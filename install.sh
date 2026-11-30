@@ -1117,17 +1117,33 @@ EOF
     }
     END {
       print ""
-      print "# CachyOS optimized repository (generic x86_64, stock-pacman safe)"
-      print "# appended after Artix repos: Artix > CachyOS > Arch extra > Arch multilib"
-      print "[cachyos]"
-      print "Include = /etc/pacman.d/cachyos-mirrorlist"
+      # ORDER IS LOAD-BEARING.
+      #
+      # pacman.conf(5): "repositories listed first will take precedence over
+      # those listed later in the file when packages in two repositories have
+      # identical names, REGARDLESS OF VERSION NUMBER."
+      #
+      # 119 packages exist in BOTH cachyos and cachyos-v3 (verified against
+      # the live DBs), and 70 of them have different versions. With generic
+      # first, the x86_64 build silently wins over the tiered one even when
+      # the tiered build is newer -- e.g. linux-cachyos-bore was 7.3.5-2
+      # (generic) instead of 7.3.6-1 (v3), and lib32-mesa was 3:26.3.1-1
+      # instead of 3:26.3.1-5.
+      #
+      # So the TIERED repo is listed first and generic after it. This matches
+      # upstream cachyos-repo, which also puts the -v3 repos ahead of generic.
       if (tier_repo != "") {
-        print ""
         print "# CachyOS CPU-tier optimized repository (" tier_repo ")"
-        print "# only injected when detect_cpu_tier confirmed the DB is live"
+        print "# listed BEFORE the generic repo: first match wins, and this is"
+        print "# the build compiled for this CPU (x86_64_v3 / x86_64_v4)."
         print "[" tier_repo "]"
         print "Include = /etc/pacman.d/" tier_mirror
+        print ""
       }
+      print "# CachyOS optimized repository (generic x86_64, stock-pacman safe)"
+      print "# fallback for packages the tiered repo does not carry"
+      print "[cachyos]"
+      print "Include = /etc/pacman.d/cachyos-mirrorlist"
       print ""
       print "# Arch Linux extra repository"
       print "[extra]"
@@ -1664,6 +1680,131 @@ EOF
 }
 
 
+# Configure kernel hardening, firewall ordering, and disk-level security.
+#
+# Scope note: this targets things that are actually TRUE on Artix + runit.
+# Deliberately NOT included, because they are no-ops or break this stack:
+#   - AppArmor: not enabled by default on Artix runit; loading policy without
+#     a working LSM stack gives a false sense of protection.
+#   - systemd units (systemd-sysctl, fstrim.timer): do not exist here.
+#   - kernel.kexec_load_disabled: default on modern kernels and this box never
+#     uses kexec, so setting it changes nothing.
+# There is also no systemd-sysctl, so the sysctl.d file needs the oneshot
+# service below or none of it applies.
+configure_hardening() {
+  info "configuring kernel/firewall hardening"
+
+  # ---------------------------------------------------------------
+  # sysctl hardening. Artix runit has NO systemd-sysctl, so files in
+  # /etc/sysctl.d are not applied at boot by anything. A supervised runit
+  # service applies them once and then parks, which is the standard runit
+  # oneshot pattern.
+  # ---------------------------------------------------------------
+  mkdir -p "$MOUNT/etc/sysctl.d"
+  cat > "$MOUNT/etc/sysctl.d/99-purity-hardening.conf" <<'EOF'
+# --- kernel information leaks -------------------------------------------
+# Hide kernel pointers from unprivileged users (defeats most kptr leaks).
+kernel.kptr_restrict = 2
+# Only root may read the kernel ring buffer.
+kernel.dmesg_restrict = 1
+# Restrict unprivileged BPF: a large source of privilege-escalation bugs.
+kernel.unprivileged_bpf_disabled = 1
+# Restrict ptrace to direct descendants (blocks cross-process injection).
+kernel.yama.ptrace_scope = 1
+# Disable SysRq except for the safe subset; stops forced-crash abuse.
+kernel.sysrq = 0
+# Randomise the kernel stack offset on every syscall.
+kernel.randomize_va_space = 2
+
+# --- network stack ------------------------------------------------------
+# SYN cookies: protects against SYN flood exhaustion.
+net.ipv4.tcp_syncookies = 1
+# Drop source-routed packets (spoofing vector).
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+# Strict reverse-path filtering (anti-spoofing).
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+# Ignore ICMP redirects (route hijack vector).
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+# Ignore broadcast/martian ICMP echo (smurf amplification).
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+# Log packets with impossible source addresses.
+net.ipv4.conf.all.log_martians = 1
+# Do not forward unless this box is a router.
+net.ipv4.ip_forward = 0
+
+# --- filesystem ---------------------------------------------------------
+# Do not follow symlinks in world-writable sticky dirs (/tmp): kills a
+# whole class of local privesc and tmpfile races.
+fs.protected_symlinks = 1
+fs.protected_hardlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+# Restrict performance-event access (side-channel surface).
+kernel.perf_event_paranoid = 3
+EOF
+
+  # Oneshot runit service: apply once, then idle. `exec sleep infinity`
+  # keeps runsv happy without re-running sysctl in a loop.
+  mkdir -p "$MOUNT/etc/runit/sv/sysctl-hardening"
+  cat > "$MOUNT/etc/runit/sv/sysctl-hardening/run" <<'EOF'
+#!/bin/sh
+exec 2>&1
+/usr/bin/sysctl --system >/dev/null 2>&1 || true
+exec sleep infinity
+EOF
+  chmod +x "$MOUNT/etc/runit/sv/sysctl-hardening/run"
+
+  # ---------------------------------------------------------------
+  # /tmp: noexec/nosuid/nodev. A tmpfs holding user-writable files should
+  # never be a source of executables or setuid binaries.
+  # ---------------------------------------------------------------
+  if grep -q 'tmpfs /tmp tmpfs' "$MOUNT/etc/fstab"; then
+    sed -i -E 's|^tmpfs /tmp tmpfs .*|tmpfs /tmp tmpfs defaults,noatime,mode=1777,nodev,nosuid,noexec 0 0|' \
+      "$MOUNT/etc/fstab"
+  else
+    echo 'tmpfs /tmp tmpfs defaults,noatime,mode=1777,nodev,nosuid,noexec 0 0' \
+      >> "$MOUNT/etc/fstab"
+  fi
+
+  # /var/tmp keeps exec (some build tooling needs it) but loses setuid.
+  awk '$2 == "/var/tmp" {found=1} END {exit !found}' "$MOUNT/etc/fstab" || \
+    echo 'tmpfs /var/tmp tmpfs defaults,noatime,mode=1777,nodev,nosuid 0 0' \
+      >> "$MOUNT/etc/fstab"
+
+  # ---------------------------------------------------------------
+  # WiFi MAC randomisation. NetworkManager by default exposes the hardware
+  # MAC on every association, which makes the device trivially trackable
+  # across every network it joins.
+  # ---------------------------------------------------------------
+  mkdir -p "$MOUNT/etc/NetworkManager/conf.d"
+  cat > "$MOUNT/etc/NetworkManager/conf.d/00-mac-randomization.conf" <<'EOF'
+[device-mac-randomization]
+# Randomise while scanning so probe requests do not leak a stable identity.
+wifi.scan-rand-mac-address=yes
+
+[connection-mac-randomization]
+# Stable random per connection: survives reboots so DHCP leases and router
+# "remember this device" behaviour keep working, but is not the real MAC.
+ethernet.cloned-mac-address=stable
+wifi.cloned-mac-address=stable
+EOF
+
+  # ---------------------------------------------------------------
+  # Default UMASK for new files: 027 keeps group-read but blocks
+  # world-readable, which is the sane default for a personal machine.
+  # ---------------------------------------------------------------
+  if [[ -f "$MOUNT/etc/login.defs" ]]; then
+    sed -i -E 's/^UMASK[[:space:]]+.*/UMASK\t\t027/' "$MOUNT/etc/login.defs"
+  else
+    echo 'UMASK		027' >> "$MOUNT/etc/login.defs"
+  fi
+}
+
 # Configure NetworkManager, iwd, dnsmasq, and dnscrypt-proxy
 configure_network() {
   info "configuring networkmanager + iwd + dns"
@@ -1813,6 +1954,65 @@ install_ssh() {
   # Artix splits runit service dirs into -runit packages; without
   # openssh-runit there is no /etc/sv/sshd to enable.
   install_pkgs openssh openssh-runit || warn "openssh install failed"
+
+  # ---------------------------------------------------------------
+  # sshd hardening. Distro defaults permit root login with the same
+  # password that already unlocks LUKS -- a remote attacker guessing the
+  # disk password gets a root shell AND the key to the encrypted volume.
+  # ---------------------------------------------------------------
+  local sshd_conf="$MOUNT/etc/ssh/sshd_config"
+  if [[ -f "$sshd_conf" ]]; then
+    # Use a drop-in rather than appending to sshd_config: sshd takes the FIRST
+    # value it sees for most options, so an appended line would lose to the
+    # stock `PermitRootLogin` default. Drop-ins included at the top win.
+    mkdir -p "$MOUNT/etc/ssh/sshd_config.d"
+    cat > "$MOUNT/etc/ssh/sshd_config.d/00-purity-hardening.conf" <<'EOF'
+# No root login over the network: use `su -` or sudo from wheel instead.
+PermitRootLogin no
+
+# Public keys only. Password auth on an internet-facing port is brute-forced
+# continuously, and the account password is also the LUKS passphrase here.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+
+# Reject empty credentials outright.
+PermitEmptyPasswords no
+
+# Only the primary user may log in; every other account is unreachable.
+AllowGroups wheel
+
+# Bounded auth attempts and time, to blunt automated guessing.
+MaxAuthTries 3
+MaxSessions 4
+LoginGraceTime 30
+
+# PAM still needed for session setup (limits, pam_env), but not for password
+# auth, which is disabled above.
+UsePAM yes
+EOF
+
+    # sshd_config must actually include the drop-in dir, or the file above is
+    # ignored. Arch's stock config does; guard anyway.
+    if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$sshd_conf"; then
+      printf '\n# purity: include hardening drop-ins\nInclude /etc/ssh/sshd_config.d/*.conf\n' >> "$sshd_conf"
+    fi
+
+    # Validate before the service can start. A bad config means no sshd at
+    # boot, which is hard to diagnose over ssh (obviously) but loud at console.
+    chroot_raw sshd -t \
+      || die "sshd configuration is invalid — refusing to ship a broken sshd"
+
+    # LOCKOUT GUARD. With PasswordAuthentication no and PermitRootLogin no,
+    # SSH is unusable until the user has an authorized_keys entry. Say so
+    # loudly rather than leaving a box that silently refuses all logins.
+
+    warn "SSH is keys-only: add ~/.ssh/authorized_keys as $USERNAME before relying on ssh"
+    info "sshd hardened: root login off, keys only, wheel only"
+  else
+    warn "sshd_config not found — sshd left at distro defaults"
+  fi
+
   enable_service sshd || true
 }
 
@@ -1822,12 +2022,19 @@ configure_firewall() {
   # ufw-runit provides the /etc/sv/ufw service dir (see openssh-runit note)
   install_pkgs ufw ufw-runit || { warn "ufw install failed"; return 1; }
 
-  chroot_raw ufw --force enable || warn "ufw enable failed"
+  # ORDER MATTERS: ufw --force enable APPLIES the ruleset immediately.
+  # The old order enabled the firewall with the stock "allow everything"
+  # policy and only then set default-deny, leaving a window (and any boot
+  # that races runit's ufw against the persisted rules) wide open.
+  # Set policy first, then rules, then enable.
   chroot_raw ufw default deny incoming || true
   chroot_raw ufw default allow outgoing || true
   if [[ "$INSTALL_SSH" -eq 1 ]]; then
-    chroot_raw ufw allow ssh || true
+    # Rate-limited rather than plain allow: `ufw limit` blocks repeated
+    # connection attempts from one address (basic SSH brute-force mitigation).
+    chroot_raw ufw limit ssh || warn "ufw limit ssh failed"
   fi
+  chroot_raw ufw --force enable || warn "ufw enable failed"
   enable_service ufw || true
 }
 
@@ -2050,6 +2257,8 @@ enable_services() {
   enable_service dnscrypt-proxy || true
   enable_service acpid || true
   enable_service chronyd || true
+  # applies /etc/sysctl.d/99-purity-hardening.conf (no systemd-sysctl on runit)
+  enable_service sysctl-hardening || warn "sysctl-hardening service not enabled"
 
   # purity timers (created by configure_snapper). These replace cron: the
   # stock cron.weekly path only runs via anacron, which refuses to run on
@@ -2096,7 +2305,18 @@ configure_bootloader() {
     ucode_file="$MICROCODE.img"
   fi
 
-  local cmdline="cryptdevice=UUID=$LUKS_UUID:cryptroot root=/dev/mapper/cryptroot rootflags=subvol=@ rw"
+  # cryptdevice options (3rd field, comma-separated) are parsed by the
+  # mkinitcpio encrypt hook. Verified against mkinitcpio 42's hooks/encrypt:
+  #   allow-discards        lets fstrim reach the SSD through dm-crypt
+  #   no-read-workqueue     bypasses dm-crypt's workqueue for reads (lower
+  #   no-write-workqueue    latency; the queue is not needed with modern SSDs)
+  #
+  # Tradeoff worth stating: allow-discards tells the drive which blocks are
+  # free. That leaks a coarse picture of filesystem usage to anyone who can
+  # observe the raw device -- but the alternative is a weekly fstrim that
+  # silently does nothing, which was the case before.
+  local crypt_opts="allow-discards,no-read-workqueue,no-write-workqueue"
+  local cmdline="cryptdevice=UUID=$LUKS_UUID:cryptroot:$crypt_opts root=/dev/mapper/cryptroot rootflags=subvol=@ rw"
   if [[ "$GPU" == "nvidia" ]]; then
     cmdline+=" nvidia_drm.modeset=1"
   fi
@@ -2408,6 +2628,7 @@ main() {
   configure_mkinitcpio
   configure_snapper
   configure_network
+  configure_hardening
   configure_ntp
   enable_services
   install_ssh

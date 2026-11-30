@@ -51,6 +51,8 @@ Before partitioning, it displays the target disk and requires typing `YES` to co
 purity/
 ├── install.sh              # Main installer
 ├── run.sh                  # Parse-check wrapper, then execs install.sh
+├── docs/
+│   └── ssh4noobs.md        # post-install SSH guide (keys-only lockout recovery)
 ├── extra/
 │   ├── limine-assets/black.bmp
 │   ├── mirror-rank.sh      # Standalone mirrorlist ranker
@@ -99,6 +101,15 @@ boot. Work runs sequentially after each sleep, so a slow job can never stack
 up copies of itself.
 
 No cron is installed. Everything periodic is a runit service.
+
+## SSH
+
+SSH is installed **keys-only**: password auth and root login are both disabled,
+and only `wheel` members may connect. This means **ssh does not work until you
+add a public key** — and `ssh-copy-id` cannot help, because it authenticates
+with the password that is now disabled.
+
+Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you.
 
 ## Requirements
 
