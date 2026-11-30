@@ -149,36 +149,60 @@ ensure_live_packages() {
   # Full upgrade, NOT `pacman -Sy` + `pacman -S`.
   #
   # On the Artix ISO the live system's installed packages can be older than
-  # what the mirrors now serve. `-Sy` then `-S openssl` pulls a NEW openssl
-  # against an OLD sudo, which is exactly the failure seen in the VM:
+  # what the mirrors now serve. `-Sy` then `-S openssl` pulled a NEW openssl
+  # against an OLD sudo:
   #     installing openssl breaks dependency 'libssl.so=3-64' required by sudo
-  # A partial upgrade is unsupported, and here it silently cost the script
-  # parted. -Syu keeps the live environment self-consistent first.
+  # A partial upgrade is unsupported. -Syu keeps the live environment
+  # self-consistent first.
   pacman -Syu --noconfirm || die "cannot upgrade live system"
 
-  # Packages required for partitioning, filesystems, encryption, bootloader, networking
-  local pkgs=(
+  # ---------------------------------------------------------------------
+  # REQUIRED: the script cannot proceed past partitioning without these.
+  # Anything here that fails is fatal, because the alternative is a crash
+  # 200 lines later with a less obvious message.
+  #
+  # NOTE: every name here must exist on BOTH Artix and Arch. A single
+  # nonexistent name makes `pacman -S` reject the whole transaction, which
+  # is how one bad entry previously took parted down with it.
+  # ---------------------------------------------------------------------
+  local required=(
     curl ca-certificates parted btrfs-progs cryptsetup dosfstools e2fsprogs
-    util-linux pciutils efibootmgr arch-install-scripts pacman-contrib rsync
+    util-linux pciutils rsync
   )
-  # Install them unconditionally. The old version pre-filtered with
-  # `pacman -Si` and only installed what passed -- so when the live DB was
-  # stale or a dependency conflicted, parted was silently dropped and
-  # partitioning died with "parted: command not found". A hard dependency of
-  # the script must never be optional.
-  pacman -S --needed --noconfirm "${pkgs[@]}" \
-    || die "cannot install live packages (parted/cryptsetup are required)"
+  pacman -S --needed --noconfirm "${required[@]}" \
+    || die "cannot install required live packages"
+
+  # ---------------------------------------------------------------------
+  # OPTIONAL: nice to have, each installed independently so one missing
+  # name cannot abort the rest.
+  #
+  #   efibootmgr           UEFI boot entries (BIOS installs do not need it)
+  #   pacman-contrib       rankmirrors (falls back to unranked mirrorlist)
+  #   arch-install-scripts Arch-only: basestrap/fstabgen/arch-chroot
+  #   artools-base         Artix equivalent, provides basestrap/fstabgen
+  #
+  # There is a plain `chroot` fallback in chroot_raw(), so neither helper
+  # package is strictly required.
+  # ---------------------------------------------------------------------
+  local opt
+  for opt in efibootmgr pacman-contrib arch-install-scripts artools-base; do
+    pacman -S --needed --noconfirm "$opt" >/dev/null 2>&1 \
+      || warn "live package unavailable: $opt"
+  done
 
   # Verify the tools that actually abort the install are present. Cheap, and
-  # it turns a crash 200 lines later into a clear message here.
+  # it turns a crash later into a clear message here.
   local t
-  for t in parted cryptsetup mkfs.btrfs mkfs.vfat wipefs lsblk partprobe \
-           sgdisk blkid; do
+  for t in parted cryptsetup mkfs.btrfs mkfs.vfat wipefs lsblk partprobe blkid; do
     command -v "$t" >/dev/null 2>&1 || die "required tool missing after install: $t"
   done
 
-  # rankmirrors lives in pacman-contrib; without it mirror ranking silently
-  # degrades to "rankmirrors not available" and dead mirrors stay in place.
+  # One of these must exist to bootstrap the target root.
+  if ! command -v basestrap >/dev/null 2>&1 \
+     && ! command -v pacstrap >/dev/null 2>&1; then
+    die "neither basestrap (artools-base) nor pacstrap (arch-install-scripts) is available"
+  fi
+
   if ! command -v rankmirrors >/dev/null 2>&1; then
     warn "rankmirrors unavailable — mirror list will not be pruned"
   fi
@@ -697,8 +721,15 @@ generate_fstab() {
   elif command -v genfstab >/dev/null 2>&1; then
     genfstab -U "$MOUNT" > "$MOUNT/etc/fstab"
   else
-    warn "no fstab generator found"
+    # An empty or missing fstab produces a system that cannot boot. This used
+    # to be a warn, so a missing artools-base/arch-install-scripts would run
+    # the whole install to completion and hand back an unbootable machine.
+    die "no fstab generator (fstabgen/genfstab) — install artools-base or arch-install-scripts"
   fi
+
+  # The root entry is the one line without which nothing mounts at boot.
+  grep -q 'subvol=@' "$MOUNT/etc/fstab" \
+    || die "generated fstab has no subvol=@ root entry — refusing to continue"
 
   # Add swapfile entry if created
   if [[ "$SWAP_CREATED" -eq 1 ]]; then
@@ -717,12 +748,16 @@ generate_fstab() {
 prepare_chroot() {
   info "preparing chroot"
 
-  # arch-chroot handles bind mounts automatically; manual fallback if missing
+  # arch-chroot is Arch-only and comes from arch-install-scripts; Artix ships
+  # artools-base instead. Either way the manual bind-mount path below is a
+  # complete fallback, so a missing helper must never abort the install.
+  # `set -e` means an unguarded pacman call here kills the whole run.
   if ! command -v arch-chroot >/dev/null 2>&1; then
-    pacman -S --needed --noconfirm arch-install-scripts || true
+    pacman -S --needed --noconfirm arch-install-scripts >/dev/null 2>&1 || true
   fi
 
   if ! command -v arch-chroot >/dev/null 2>&1; then
+    info "arch-chroot unavailable — using manual bind mounts"
     local d
     for d in proc sys dev dev/pts run; do
       mkdir -p "$MOUNT/$d"
