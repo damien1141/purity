@@ -1222,15 +1222,30 @@ install_official_packages() {
     esac
   fi
 
+  # ---------------------------------------------------------------------
+  # initramfs provider MUST be installed BEFORE any kernel.
+  #
+  # Every CachyOS and Arch kernel package declares:
+  #     %DEPENDS% coreutils kmod initramfs
+  # and `initramfs` is a VIRTUAL package provided only by mkinitcpio, booster
+  # or dracut -- none of which Artix `base` pulls in. Installing the kernel
+  # first therefore fails the dependency resolution, and install_first_found
+  # silently walks down to the next candidate. That is exactly how the VM
+  # ended up on the generic `linux-cachyos-bore` instead of the tiered
+  # `-bore-lto`, with only:
+  #     warn: - pacman: linux-cachyos-bore-lto
+  #     warn: - pacman: linux-cachyos-bore-lto-headers
+  # ---------------------------------------------------------------------
+  info "installing initramfs provider (required by every kernel)"
+  install_pkgs mkinitcpio || die "mkinitcpio is required before installing a kernel"
+
   # Tiered kernel first, then generic bore, then plain cachyos, then arch.
-  # install_first_found walks the list and stops at the first available.
   install_first_found \
     "$kernel_pkg" linux-cachyos-bore linux-cachyos linux \
     || die "no kernel found"
   install_first_found \
     "$kernel_headers_pkg" linux-cachyos-bore-headers \
     linux-cachyos-headers linux-headers || true
-  install_pkgs mkinitcpio || true
 
   info "installing core utilities"
   install_pkgs \
