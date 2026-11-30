@@ -1149,9 +1149,20 @@ pkg_available() {
   [[ -n "$(chroot_raw pacman -Ssq "^$(pkg_regex "$p")\$" 2>/dev/null)" ]]
 }
 
-# Install packages that exist in the package list (filters unavailable ones)
+# Install packages, skipping names that are not in any configured repo.
+#
+# RETURN VALUE MATTERS:
+#   0  every requested package was requested from pacman AND installed
+#   1  something was missing, or pacman failed
+#
+# Previously this returned 0 whenever the "available" list ended up empty,
+# so `install_pkgs foo || die "..."` could never fire -- the call reported
+# success having installed nothing. That silently defeated the guard around
+# the initramfs provider, which is why a missing kernel dependency looked
+# like a successful step.
 install_pkgs() {
   local available=()
+  local missing=()
   local p
 
   for p in "$@"; do
@@ -1163,34 +1174,40 @@ install_pkgs() {
       # Record it. A skipped package used to vanish silently, so
       # report_failures printed "no recorded failures" on a broken install.
       FAILED+=("missing: $p")
+      missing+=("$p")
     fi
   done
 
-  if ((${#available[@]} == 0)); then
-    return 0
+  if ((${#available[@]})); then
+    if ! chroot_raw pacman -S --needed --noconfirm "${available[@]}"; then
+      warn "failed to install: ${available[*]}"
+      # Force space separation regardless of global IFS
+      local failed_pkgs
+      failed_pkgs="$(IFS=" "; echo "${available[*]}")"
+      FAILED+=("pacman: $failed_pkgs")
+      return 1
+    fi
   fi
 
-  if ! chroot_raw pacman -S --needed --noconfirm "${available[@]}"; then
-    warn "failed to install: ${available[*]}"
-    # Force space separation regardless of global IFS
-    local failed_pkgs
-    failed_pkgs="$(IFS=" "; echo "${available[*]}")"
-    FAILED+=("pacman: $failed_pkgs")
-    return 1
-  fi
+  # Fail if anything was filtered out, so callers that `die` on failure
+  # actually do. A caller using `|| true` is unaffected.
+  ((${#missing[@]} == 0))
 }
 
-# Try to install the first available package from a list (for alternatives)
+# Install the first package from a candidate list that actually exists.
+#
+# Uses install_pkgs (not a bare existence check) so a package that exists but
+# fails to install advances to the next candidate instead of reporting
+# success. Returns 1 only if nothing in the list could be installed.
 install_first_found() {
   local p
   for p in "$@"; do
     [[ -n "$p" ]] || continue
-    if pkg_available "$p"; then
-      if install_pkgs "$p"; then
-        return 0
-      fi
-      warn "$p failed, trying next candidate"
+    pkg_available "$p" || continue
+    if install_pkgs "$p"; then
+      return 0
     fi
+    warn "$p failed, trying next candidate"
   done
   return 1
 }
