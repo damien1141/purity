@@ -60,6 +60,11 @@ MICROCODE="intel-ucode" # CPU microcode package (intel-ucode or amd-ucode)
 CPU_TIER="generic"
 # Whether the detected tier has a real CachyOS repo (1) or only generic exists (0)
 CPU_TIER_REPO=0
+# Arch token for the tiered repo (x86_64_v3 / x86_64_v4). Empty = generic only.
+# MUST also be written into the target pacman.conf as an explicit Architecture,
+# otherwise pacman rejects tiered packages with
+#     "does not have a valid architecture"
+ARCH_TOKEN=""
 BOOT_PART=""            # Boot partition device path
 ROOT_PART=""            # Root (LUKS) partition device path
 LUKS_UUID=""            # UUID of the LUKS partition (for kernel cmdline)
@@ -415,19 +420,35 @@ detect_cpu_tier() {
   info "cpu tier: $CPU_TIER"
 
   # Probe the real tiered DB for this tier. Generic always exists.
-  local arch_token="" probe_db=""
+  local probe_db=""
   case "$CPU_TIER" in
-    v3)     arch_token="x86_64_v3";  probe_db="https://cdn77.cachyos.org/repo/$arch_token/cachyos-v3/cachyos-v3.db" ;;
-    v4)     arch_token="x86_64_v4";  probe_db="https://cdn77.cachyos.org/repo/$arch_token/cachyos-v4/cachyos-v4.db" ;;
-    znver4) arch_token="x86_64_v4";  probe_db="https://cdn77.cachyos.org/repo/$arch_token/cachyos-znver4/cachyos-znver4.db" ;;
-    *)      CPU_TIER_REPO=0; return 0 ;;
+    v3)
+      ARCH_TOKEN="x86_64_v3"
+      probe_db="https://cdn77.cachyos.org/repo/$ARCH_TOKEN/cachyos-v3/cachyos-v3.db"
+      ;;
+    v4)
+      ARCH_TOKEN="x86_64_v4"
+      probe_db="https://cdn77.cachyos.org/repo/$ARCH_TOKEN/cachyos-v4/cachyos-v4.db"
+      ;;
+    znver4)
+      # znver4 packages declare %ARCH% x86_64_v4, NOT x86_64_znver4
+      # (verified against the cachyos-znver4 DB).
+      ARCH_TOKEN="x86_64_v4"
+      probe_db="https://cdn77.cachyos.org/repo/$ARCH_TOKEN/cachyos-znver4/cachyos-znver4.db"
+      ;;
+    *)
+      CPU_TIER_REPO=0
+      ARCH_TOKEN=""
+      return 0
+      ;;
   esac
 
   if curl -fsSI "$probe_db" >/dev/null 2>&1; then
     CPU_TIER_REPO=1
-    info "tiered cachyos repo available for $CPU_TIER ($arch_token)"
+    info "tiered cachyos repo available for $CPU_TIER ($ARCH_TOKEN)"
   else
     CPU_TIER_REPO=0
+    ARCH_TOKEN=""
     warn "cachyos $CPU_TIER repo unavailable (404) — falling back to generic x86_64"
   fi
 }
@@ -979,6 +1000,27 @@ configure_repos() {
   set_pacman_option "$pacman_conf" ParallelDownloads 8
   # Colour output makes the log readable when something goes wrong.
   set_pacman_option "$pacman_conf" Color
+
+  # ---------------------------------------------------------------------
+  # Architecture MUST include the tier token, or every tiered package fails:
+  #     error: package linux-cachyos-bore-lto-7.3.6-1-x86_64_v3
+  #            does not have a valid architecture
+  #
+  # `Architecture = auto` only yields the tiers libalpm was COMPILED with,
+  # which on the Artix ISO is plain `x86_64`. Listing x86_64_v3/v4 explicitly
+  # makes pacman accept them regardless of how libalpm was built.
+  #
+  # Order matters: broadest first, most specific last. Both stay listed so
+  # Artix/Arch `any`+`x86_64` packages keep resolving.
+  # ---------------------------------------------------------------------
+  if [[ -n "$ARCH_TOKEN" ]]; then
+    set_pacman_option "$pacman_conf" Architecture "x86_64 $ARCH_TOKEN"
+    info "target Architecture = x86_64 $ARCH_TOKEN"
+  else
+    set_pacman_option "$pacman_conf" Architecture "x86_64"
+    info "target Architecture = x86_64 (generic)"
+  fi
+
 
 
   # generic layout is ONE merged repo: /repo/x86_64/cachyos/. there is no
