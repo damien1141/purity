@@ -500,12 +500,43 @@ check_disk_space() {
   info "disk size: ${disk_size_gib}GiB"
 }
 
+# Force-remove the cryptroot device-mapper node.
+#
+# A failed run leaves /dev/mapper/cryptroot registered. The next run then
+# repartitions the disk, so that stale node points at a device that no longer
+# holds a valid LUKS header -- and `cryptsetup open ... cryptroot` dies with
+#     device-mapper: reload ioctl on cryptroot failed: Invalid argument
+# cryptsetup close alone cannot clear a suspended node, so dmsetup remove
+# --force is the escape hatch. Without this, every failed attempt costs a
+# live-ISO reboot.
+force_close_cryptroot() {
+  [[ -e /dev/mapper/cryptroot ]] || return 0
+  warn "removing stale /dev/mapper/cryptroot"
+
+  # Anything still mounted on it must go first, or the remove will fail.
+  local m
+  while read -r m; do
+    [[ -n "$m" ]] && { umount -l "$m" 2>/dev/null || true; }
+  done < <(awk '$1 == "/dev/mapper/cryptroot" {print $2}' /proc/mounts)
+
+  cryptsetup close cryptroot 2>/dev/null || true
+  dmsetup remove --force cryptroot 2>/dev/null || true
+
+  local tries=0
+  while [[ -e /dev/mapper/cryptroot ]] && (( tries < 5 )); do
+    dmsetup remove --force cryptroot 2>/dev/null || true
+    sleep 1
+    tries=$((tries + 1))
+  done
+
+  [[ -e /dev/mapper/cryptroot ]] && die "cannot clear stale /dev/mapper/cryptroot — reboot the live ISO"
+  return 0
+}
+
 check_existing_luks() {
   info "checking for existing LUKS"
   if [[ -e /dev/mapper/cryptroot ]]; then
-    warn "closing existing /dev/mapper/cryptroot"
-    cryptsetup close cryptroot || true
-    dmsetup remove --force cryptroot 2>/dev/null || true
+    force_close_cryptroot
   fi
 
   local expected_root_part
@@ -519,6 +550,7 @@ check_existing_luks() {
     warn "LUKS header detected on $expected_root_part — it will be wiped after confirmation"
   fi
 }
+
 
 # Get partition path accounting for NVMe (pN) vs SCSI (N) naming
 part_path() {
@@ -588,12 +620,20 @@ setup_filesystems() {
     --hash sha512 \
     --pbkdf argon2id \
     --batch-mode \
-    "$ROOT_PART"
+    "$ROOT_PART" \
+    || die "luksFormat failed on $ROOT_PART"
 
-  # Open LUKS container as /dev/mapper/cryptroot
-  printf '%s' "$USER_PASSWORD" | cryptsetup open "$ROOT_PART" cryptroot
+  # Open LUKS container as /dev/mapper/cryptroot.
+  # Clear any stale node first: reprovisioning the disk can leave the mapper
+  # registered against a device that no longer carries a LUKS header, which
+  # makes this exact call fail with "reload ioctl ... Invalid argument".
+  force_close_cryptroot
+  printf '%s' "$USER_PASSWORD" | cryptsetup open "$ROOT_PART" cryptroot \
+    || die "cryptsetup open failed on $ROOT_PART"
+  [[ -b /dev/mapper/cryptroot ]] || die "/dev/mapper/cryptroot did not appear"
   # Store LUKS UUID for kernel command line
   LUKS_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+  [[ -n "$LUKS_UUID" ]] || die "could not read LUKS UUID from $ROOT_PART"
 
   # Btrfs mount options: zstd:1 compression, noatime, v2 space cache
   # Add ssd option for TRIM/discard support on SSDs
