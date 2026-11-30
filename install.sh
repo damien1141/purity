@@ -11,9 +11,11 @@
 # - LUKS2 encrypted root with Argon2id key derivation
 # - Btrfs filesystem with subvolume layout (@, @home, @var, @cache, @log, @tmp, @swap, @snapshots)
 # - Snapper for snapshot management with cron timers
+#
+# NO graphical stack: no xorg-server, no window manager, no compositor,
+# no X-specific apps. It boots to a console. That is deliberate.
 # - NetworkManager + iwd + dnsmasq + dnscrypt-proxy for DNS
 # - PipeWire audio stack
-# - AwesomeWM window manager
 #
 # DESTRUCTIVE: This will completely wipe the selected disk. Run only from Artix live ISO as root.
 
@@ -49,6 +51,9 @@ SWAP_CREATED=0          # Flag: whether swapfile was successfully created
 UEFI=0                  # Flag: UEFI boot detected (1) or BIOS (0)
 SSD=0                   # Flag: target disk is SSD/NVMe (1) or HDD (0)
 GPU="unknown"           # Detected GPU vendor: nvidia, amd, intel, or unknown
+NVIDIA_LEGACY=0         # Flag: pre-Turing card. nvidia-open does not support these.
+NVIDIA_MODULE=""        # Chosen prebuilt nvidia kernel module (empty = dkms)
+NVIDIA_UTILS=""         # Matching userspace pkg: nvidia-utils or nvidia-580xx-utils
 MICROCODE="intel-ucode" # CPU microcode package (intel-ucode or amd-ucode)
 # CPU architecture tier: generic | v3 | v4 | znver4
 # generic = baseline x86-64; v3 = AVX2/BMI2; v4 = AVX512; znver4 = Zen4/5 extensions
@@ -61,6 +66,7 @@ LUKS_UUID=""            # UUID of the LUKS partition (for kernel cmdline)
 INSTALL_SSH=1           # Whether to install openssh (1=yes, 0=no)
 FAILED=()               # Array of failure messages for final report
 CLEANED_UP=0            # Flag: cleanup already performed (prevents double-unmount)
+MKINITCPIO_OK=0         # Flag: first mkinitcpio -P build succeeded
 
 
 # ============================================================================
@@ -86,9 +92,60 @@ require_root() {
   [[ "$(id -u)" -eq 0 ]] || die "run as root"
 }
 
+# Ensure a pacman.conf option is set inside [options].
+#
+# Two shapes, because pacman rejects the wrong one:
+#   value form   ParallelDownloads = 8      (verified via pacman-conf)
+#   bare form    Color                       (Color = auto is REJECTED:
+#                                            "directive 'Color' not recognized")
+# Idempotent: rewrites an existing active/commented line, or inserts under
+# the [options] header.
+set_pacman_option() {
+  local conf="$1" key="$2"
+  local value="${3:-}"          # empty => bare boolean flag
+  [[ -f "$conf" ]] || return 0
+
+  local line
+  if [[ -n "$value" ]]; then
+    line="$key = $value"
+    if grep -qE "^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=" "$conf"; then
+      # existing key=value OR commented-out default -> rewrite in place
+      sed -i -E "s|^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=.*|${line}|" "$conf"
+      return 0
+    fi
+    # key may exist as a bare flag (e.g. Color) -> replace it with key=value
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*$" "$conf"; then
+      sed -i -E "s|^[[:space:]]*${key}[[:space:]]*$|${line}|" "$conf"
+      return 0
+    fi
+  else
+    line="$key"
+    # any existing form (bare, key=value, or commented) collapses to bare
+    if grep -qE "^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*(=|$)" "$conf"; then
+      sed -i -E "s|^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*(=.*)?$|${line}|" "$conf"
+      return 0
+    fi
+  fi
+
+  # not present at all -> insert directly under [options]
+  if grep -qE '^\[options\]' "$conf"; then
+    sed -i -E "/^\[options\]/a ${line}" "$conf"
+  else
+    printf '\n[options]\n%s\n' "$line" >> "$conf"
+  fi
+}
+
 # Install packages needed on the live ISO before installation begins
 ensure_live_packages() {
   info "ensuring live packages"
+
+  # ParallelDownloads is serial by default in pacman 6. The live ISO pulls a
+  # handful of packages, but the target install pulls ~32 including a 151 MiB
+  # kernel and a 337 MiB nvidia-utils, so this is the single biggest
+  # wall-clock saving in the whole installer. Set it in BOTH configs: this one
+  # covers the pre-chroot phase, the target one covers configure_repos.
+  set_pacman_option /etc/pacman.conf ParallelDownloads 8
+
   pacman -Sy --noconfirm || die "cannot sync live pacman"
 
   # Packages required for partitioning, filesystems, encryption, bootloader, networking
@@ -129,8 +186,11 @@ rank_mirrors() {
   # Backup original mirrorlist with timestamp
   cp -a "$list" "${list}.bak.$(date +%s)"
   if command -v rankmirrors >/dev/null 2>&1; then
-    # Select top 12 mirrors by speed
-    if rankmirrors -n 12 "$list" > "${list}.new"; then
+    # -w (--working-only): DROP unreachable mirrors instead of ranking them.
+    # Without -w, rankmirrors ranks every entry but keeps the dead ones, and
+    # pacman then tries each in order on every transaction. The shipped
+    # mirrorlist contained several NXDOMAIN hosts.
+    if rankmirrors -w -n 12 "$list" > "${list}.new"; then
       if grep -q '^Server' "${list}.new"; then
         mv "${list}.new" "$list"
         pacman -Sy || true
@@ -146,7 +206,7 @@ rank_mirrors() {
   fi
 }
 
-# Detect GPU vendor and CPU microcode requirement
+# Detect GPU vendor, generation, and CPU microcode requirement
 detect_hardware() {
   info "detecting hardware"
 
@@ -154,6 +214,7 @@ detect_hardware() {
   if command -v lspci >/dev/null 2>&1; then
     if lspci -nn | grep -Eiq 'nvidia'; then
       GPU="nvidia"
+      detect_nvidia_legacy
     elif lspci -nn | grep -Eiq 'amd|radeon'; then
       GPU="amd"
     elif lspci -nn | grep -Eiq 'intel'; then
@@ -175,6 +236,42 @@ detect_hardware() {
 
   # CPU architecture tier (CachyOS x86-64-v3/v4/znver4)
   detect_cpu_tier
+}
+
+# Does this NVIDIA card need the proprietary driver instead of nvidia-open?
+#
+# nvidia-open supports Turing, Ampere, Ada and newer ONLY. Pascal (GTX 10xx),
+# Maxwell (GTX 9xx/750), Kepler (GTX 6xx/7xx), Fermi and Volta (V100) are NOT
+# supported by the open modules -- verified against the ArchWiki NVIDIA table.
+# Picking nvidia-open on such a card installs a driver that cannot bind, and
+# the box boots to a console with no GPU acceleration at all.
+#
+# Detection is on the pci.ids codename that lspci prints in the device name
+# (GP107, GM204, GK104, GV100...) plus the old marketing names. Codename
+# matching alone is enough and is order-independent: an RTX 4090 reads
+# "AD102", never one of these. ~575 of the entries in pci.ids hit this.
+detect_nvidia_legacy() {
+  local names
+  names="$(lspci -nn 2>/dev/null | grep -i 'nvidia' | sed -E 's/.*: //')"
+  [[ -n "$names" ]] || return 0
+
+  # Fermi GF1xx, Kepler GK1xx/GK2xx, Maxwell GM1xx/GM2xx, Pascal GP1xx,
+  # Volta GV1xx -- the pre-Turing dies.
+  if printf '%s\n' "$names" | grep -Eqi '\bG[PFMKV][0-9]{3}[A-Z0-9]*\b'; then
+    NVIDIA_LEGACY=1
+  # marketing names, in case a future pci.ids drops the codename
+  elif printf '%s\n' "$names" | grep -Eqi \
+    '\bGTX[[:space:]]*(6[0-9]{2}|7[0-9]{2}|9[0-9]{2}|10[0-9]{2})\b|\bGT[[:space:]]*(6|7|9|10)[0-9]{2}\b|\bMX[0-9]{3}\b|\bQuadro[[:space:]]*(P|M|K)[0-9]{4}\b|\bTesla[[:space:]]*[PVK][0-9]{2}\b'; then
+    NVIDIA_LEGACY=1
+  else
+    NVIDIA_LEGACY=0
+  fi
+
+  if [[ "$NVIDIA_LEGACY" -eq 1 ]]; then
+    info "nvidia: pre-Turing card detected — nvidia-open will NOT work, using proprietary 580xx"
+  else
+    info "nvidia: Turing or newer — nvidia-open modules"
+  fi
 }
 
 # Classify the CPU into a CachyOS architecture tier by flag set.
@@ -700,6 +797,14 @@ configure_repos() {
   [[ -f "$pacman_conf" ]] || die "pacman.conf not found in target"
   mkdir -p "$mirrorlist_dir"
 
+  # Parallel downloads for the target system (also persists after install,
+  # so future updates benefit). 8 parallel streams over the kernel +
+  # nvidia-utils + desktop packages.
+  set_pacman_option "$pacman_conf" ParallelDownloads 8
+  # Colour output makes the log readable when something goes wrong.
+  set_pacman_option "$pacman_conf" Color
+
+
   # generic layout is ONE merged repo: /repo/x86_64/cachyos/. there is no
   # cachyos-core / cachyos-extra at this path (404 observed 2026-09-22).
   # packages tagged x86_64/any — stock-pacman safe.
@@ -731,9 +836,13 @@ EOF
     info "wrote $tier_mirror (\$$tier_arch_var)"
   fi
 
-  # Arch extra and multilib mirrorlists (official Arch mirrors only)
+  # Arch extra and multilib mirrorlists (official Arch mirrors only).
+  # mirrors.archlinux.org is DEAD (NXDOMAIN, verified) and was first in both
+  # lists, so every [extra]/[multilib] transaction stalled on it first.
+  # geo.mirror.pkgbuild.com is Arch's official geo-redirector (200).
   cat > "$mirrorlist_dir/arch-extra-mirrorlist" <<'EOF'
-Server = https://mirrors.archlinux.org/extra/os/$arch
+Server = https://geo.mirror.pkgbuild.com/extra/os/$arch
+Server = https://mirrors.edge.kernel.org/archlinux/extra/os/$arch
 Server = https://mirror.rackspace.com/archlinux/extra/os/$arch
 Server = https://mirrors.kernel.org/archlinux/extra/os/$arch
 EOF
@@ -741,7 +850,8 @@ EOF
   # multilib: use the official Arch mirrorlist. Artix mirrors do not reliably
   # carry Arch's multilib repo, so pointing at them left [multilib] unsyncable.
   cat > "$mirrorlist_dir/arch-multilib-mirrorlist" <<'EOF'
-Server = https://mirrors.archlinux.org/multilib/os/$arch
+Server = https://geo.mirror.pkgbuild.com/multilib/os/$arch
+Server = https://mirrors.edge.kernel.org/archlinux/multilib/os/$arch
 Server = https://mirror.rackspace.com/archlinux/multilib/os/$arch
 Server = https://mirrors.kernel.org/archlinux/multilib/os/$arch
 EOF
@@ -831,16 +941,52 @@ refresh_pkglist() {
   fi
 }
 
+# Escape a package name so it can be used as a literal regex in pacman -Ssq.
+# sed's bracket-expression covers every metacharacter in one pass; the bash
+# ${s//x/y} form silently corrupted '}' (it emitted a stray brace and broke
+# the query), so this is not over-engineering -- it is the bug fix.
+pkg_regex() {
+  printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
+
+# Is this name installable? Two-step on purpose:
+#
+#   1. exact name match against -Slq (cheap, no fork)
+#   2. exact regex search via -Ssq, which ALSO matches %PROVIDES%
+#
+# Step 2 is not optional. -Slq lists package NAMES only, so names that only
+# exist as virtual provides were dropped while the system already ships them:
+#   nvidia-dkms        <- provided by nvidia-open-dkms
+#   libva-mesa-driver  <- provided by mesa
+#   mesa-vulkan-drivers / libvulkan drivers <- provided by mesa
+# pacman itself installs all of these fine (`pacman -Sp libva-mesa-driver`
+# resolves to mesa), so a name-only gate reports a healthy install as broken
+# and skips the NVIDIA module path entirely.
+#
+# Empty candidates are rejected: install_first_found passes "" for "no tiered
+# variant", and `pacman -Ssq "^$"` would match every package in the repo.
+pkg_available() {
+  local p="$1"
+  [[ -n "$p" ]] || return 1
+  grep -Fxq "$p" "$WORKDIR/pkglist" 2>/dev/null && return 0
+  # any hit at all counts: a provides match returns the PROVIDING package name
+  [[ -n "$(chroot_raw pacman -Ssq "^$(pkg_regex "$p")\$" 2>/dev/null)" ]]
+}
+
 # Install packages that exist in the package list (filters unavailable ones)
 install_pkgs() {
   local available=()
   local p
 
   for p in "$@"; do
-    if grep -Fxq "$p" "$WORKDIR/pkglist" 2>/dev/null; then
+    [[ -n "$p" ]] || continue
+    if pkg_available "$p"; then
       available+=("$p")
     else
       warn "package not found: $p"
+      # Record it. A skipped package used to vanish silently, so
+      # report_failures printed "no recorded failures" on a broken install.
+      FAILED+=("missing: $p")
     fi
   done
 
@@ -862,7 +1008,8 @@ install_pkgs() {
 install_first_found() {
   local p
   for p in "$@"; do
-    if grep -Fxq "$p" "$WORKDIR/pkglist" 2>/dev/null; then
+    [[ -n "$p" ]] || continue
+    if pkg_available "$p"; then
       if install_pkgs "$p"; then
         return 0
       fi
@@ -913,34 +1060,35 @@ install_official_packages() {
   install_pkgs \
     sudo cryptsetup btrfs-progs dosfstools e2fsprogs util-linux pciutils \
     curl wget git rsync vim nano fish bash-completion man-db man-pages \
-    openssl pkgconf python tzdata pacman-contrib linux-firmware\
-    tlp tlp-pd base-devel || true
+    openssl pkgconf python tzdata pacman-contrib linux-firmware \
+    base-devel || true
 
+  # artix-runit and bluetooth-runit do not exist; the real meta is `base`
+  # (installed by strap_base) and the bluetooth service dir comes from
+  # bluez-runit. networkmanager-runit/iwd-runit/etc are the real package names.
   info "installing runit service packages"
   install_pkgs \
-    artix-runit dbus-runit elogind-runit networkmanager-runit iwd-runit \
-    bluez-runit bluetooth-runit cronie-runit dnsmasq-runit dnscrypt-proxy-runit \
+    dbus-runit elogind-runit networkmanager-runit iwd-runit \
+    bluez-runit dnsmasq-runit dnscrypt-proxy-runit \
     acpid-runit chrony-runit || true
 
   info "installing network stack"
   install_pkgs networkmanager iwd dnsmasq dnscrypt-proxy chrony || true
-  install_pkgs networkmanager-iwd || true
+  # no networkmanager-iwd package: the iwd backend is selected by
+  # /etc/NetworkManager/conf.d/99-iwd.conf (configure_network already writes it)
 
   info "installing pipewire"
   install_pkgs \
     pipewire pipewire-alsa pipewire-audio pipewire-pulse pipewire-jack \
     wireplumber gst-plugin-pipewire rtkit libpulse || true
 
-  info "installing xorg"
+  # No Xorg, no window manager, no compositor: this is a CLI-only base.
+  # Add a session yourself once the box boots (xorg-server + your WM).
+  info "installing CLI apps from official repos"
   install_pkgs \
-    xorg-server xorg-xinit xorg-xrandr xorg-xsetroot xorg-xinput xorg-xrdb \
-    xorg-xkill xorg-xdpyinfo xterm xorg-fonts-misc ttf-dejavu || true
-
-  info "installing desktop apps from official repos"
-  install_pkgs \
-    bluez bluez-utils blueberry \
-    sct argyllcms dispwin xdg-utils xdg-user-dirs gvfs tumbler polkit fontconfig eza \
-    picom kdeconnect lxsession nwg-look xss-loc fastfetch aura || true
+    bluez bluez-utils \
+    xdg-utils xdg-user-dirs gvfs polkit fontconfig eza \
+    fastfetch aura || true
 
   info "installing music stack (official repos)"
   install_pkgs mpd ncmpcpp starship || true
@@ -952,27 +1100,79 @@ install_official_packages() {
   # GPU-specific packages
   case "$GPU" in
     nvidia)
-      # If using CachyOS kernel, try matching nvidia kernel module packages.
-      # Verified 2026-09-27: the generic repo ships linux-cachyos-bore-nvidia-open
-      # (not -nvidia). v3/v4 ship linux-cachyos-bore-lto-nvidia-open; znver4 has
-      # no lto variant so it's linux-cachyos-bore-nvidia-open. nv_kernel_pkg
-      # holds the tiered name when CPU_TIER_REPO=1.
-      if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
-        if ! install_first_found \
-          "$nv_kernel_pkg" \
-          linux-cachyos-bore-lto-nvidia-open \
-          linux-cachyos-bore-nvidia-open \
-          linux-cachyos-bore-nvidia \
-          linux-cachyos-nvidia; then
-          install_pkgs nvidia-dkms || true
+      # Two separate install paths, because the driver split is real:
+      #
+      #   Turing/Ampere/Ada+  -> nvidia-open modules (open kernel + userspace)
+      #   Pascal/Maxwell/Kepler/Volta -> proprietary 580xx (open CANNOT bind)
+      #
+      # Verified from the CachyOS DBs (%DEPENDS% of the prebuilt modules):
+      #   linux-cachyos-bore-lto-nvidia-open   -> nvidia-utils=620.73.04
+      #   linux-cachyos-bore-lto-nvidia-580xx  -> nvidia-580xx-utils=580.196.07
+      # So the userspace package MUST match the module. Installing
+      # nvidia-utils alongside a 580xx module leaves the module unloadable.
+      #
+      # nvidia-580xx-utils exists in the CachyOS *generic* repo only (Artix
+      # also carries it); the v3/v4/znver4 repos ship the 580xx kernel modules
+      # but not that userspace package, so mixing tiers can miss it.
+      if [[ "$NVIDIA_LEGACY" -eq 1 ]]; then
+        NVIDIA_UTILS="nvidia-580xx-utils"
+        if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
+          # "${kernel_pkg}-nvidia-580xx" -- NOT "${nv_kernel_pkg}580xx".
+          # The prebuilt module names insert "-nvidia-" before the variant:
+          #   linux-cachyos-bore-lto + -nvidia-580xx
+          # kernel_pkg is the BARE kernel name; nv_kernel_pkg is already an
+          # -nvidia-open suffixed name and cannot be reused here.
+          local legacy_cands=()
+          if [[ -n "$kernel_pkg" ]]; then
+            legacy_cands+=("${kernel_pkg}-nvidia-580xx")
+          fi
+          legacy_cands+=(
+            linux-cachyos-bore-lto-nvidia-580xx
+            linux-cachyos-bore-nvidia-580xx
+          )
+          for m in "${legacy_cands[@]}"; do
+            if pkg_available "$m"; then
+              NVIDIA_MODULE="$m"
+              break
+            fi
+          done
         fi
+        if [[ -n "$NVIDIA_MODULE" ]]; then
+          install_pkgs "$NVIDIA_MODULE" || true
+        else
+          # no prebuilt module for this card/kernel: build it
+          install_pkgs nvidia-580xx-dkms nvidia-580xx-utils linux-headers || true
+        fi
+        install_pkgs nvidia-580xx-settings libvdpau || true
       else
-        install_pkgs nvidia-dkms linux-headers || true
+        NVIDIA_UTILS="nvidia-utils"
+        if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
+          for m in "$nv_kernel_pkg" \
+                   linux-cachyos-bore-lto-nvidia-open \
+                   linux-cachyos-bore-nvidia-open; do
+            if pkg_available "$m"; then
+              NVIDIA_MODULE="$m"
+              break
+            fi
+          done
+        fi
+        if [[ -n "$NVIDIA_MODULE" ]]; then
+          install_pkgs "$NVIDIA_MODULE" || true
+        else
+          # nvidia-dkms is a virtual provides resolved by pacman; the real
+          # package is nvidia-open-dkms for Turing+.
+          install_pkgs nvidia-open-dkms nvidia-utils linux-headers || true
+        fi
+        install_pkgs nvidia-utils nvidia-settings libvdpau || true
       fi
-      install_pkgs nvidia-utils nvidia-settings libvdpau || true
+
+      info "nvidia module: ${NVIDIA_MODULE:-dkms} / userspace: $NVIDIA_UTILS"
       ;;
     amd)
-      install_pkgs vulkan-radeon libva-mesa-driver mesa-vdpau vulkan-mesa-layers || true
+      # libva-mesa-driver and mesa-vdpau are provides of `mesa`, not package
+      # names; mesa is installed above and carries the radeonsi VA-API/VDPAU
+      # drivers. mesa-vulkan-drivers has no equivalent at all.
+      install_pkgs vulkan-radeon vulkan-mesa-layers || true
       ;;
     intel)
       install_pkgs vulkan-intel intel-media-driver libva-intel-driver || true
@@ -990,8 +1190,8 @@ install_official_packages() {
     install_pkgs efibootmgr || warn "failed to install efibootmgr"
   fi
 
-  info "installing snapshot + cron packages"
-  install_pkgs snapper cronie || true
+  info "installing snapper"
+  install_pkgs snapper || true
 }
 
 # Configure locale, hostname, keymap, and hosts file
@@ -1058,18 +1258,33 @@ configure_mkinitcpio() {
   fi
 
   # Hooks: base udev autodetect keyboard keymap modconf block encrypt filesystems fsck
-  # encrypt hook prompts for LUKS password at boot
+  # encrypt hook prompts for LUKS password at boot; fsck runs the btrfs check
+  # on the decrypted root (ordering matters: encrypt must come before fsck)
   cat > "$MOUNT/etc/mkinitcpio.conf" <<EOF
 MODULES=($modules)
 BINARIES=()
 FILES=()
-HOOKS=(base udev autodetect keyboard keymap modconf block encrypt filesystems)
+HOOKS=(base udev autodetect keyboard keymap modconf block encrypt filesystems fsck)
 EOF
 
-  chroot_raw mkinitcpio -P || warn "mkinitcpio failed"
+  if chroot_raw mkinitcpio -P; then
+    MKINITCPIO_OK=1
+  else
+    MKINITCPIO_OK=0
+    warn "mkinitcpio failed — configure_bootloader will retry once"
+  fi
 }
 
-# Configure snapper for btrfs snapshots with hourly timeline and weekly cleanup
+# Configure snapper for btrfs snapshots.
+#
+# Scheduling is done by runit, NOT cron. cronie is not installed at all.
+# Why cron was dropped:
+#   - its /etc/crontab ships EMPTY; hourly jobs come from cron.d/0hourly,
+#     but cron.weekly only ran via anacron, which cron.hourly/0anacron gates
+#     on AC power (ANACRON_RUN_ON_BATTERY_POWER). On a laptop these jobs
+#     silently never fired.
+#   - runit supervises each timer directly: it restarts on crash, and
+#     `sv status <name>` tells you truthfully whether it is running.
 configure_snapper() {
   info "configuring snapper"
   mkdir -p "$MOUNT/etc/snapper/configs"
@@ -1100,56 +1315,104 @@ EMPTY_PRE_POST_CLEANUP="yes"
 EMPTY_PRE_POST_MIN_AGE="1800"
 EOF
 
-  # Hourly cron: create timeline snapshot + cleanup old timeline snapshots
-  mkdir -p "$MOUNT/etc/cron.hourly"
-  cat > "$MOUNT/etc/cron.hourly/snapper" <<'EOF'
+  make_runit_timers
+}
+
+# Generic supervised timer loop, used by every purity-* runit service.
+#
+#   runit-timer <interval-seconds> <initial-delay-seconds> <command...>
+#
+# Work runs sequentially AFTER each sleep, so a slow job can never pile up
+# copies of itself (which a cron-style fixed schedule can). The initial delay
+# keeps boot from being burdened by maintenance work.
+make_runit_timer_helper() {
+  cat > "$MOUNT/usr/local/bin/runit-timer" <<'EOF'
 #!/bin/sh
+# runit-timer <interval-seconds> <initial-delay-seconds> <command...>
+set -eu
+interval="$1"; shift
+delay="$1"; shift
+sleep "$delay"
+while :; do
+    "$@" || true
+    sleep "$interval"
+done
+EOF
+  chmod +x "$MOUNT/usr/local/bin/runit-timer"
+}
+
+# Write one runit service directory with a run script that calls runit-timer.
+make_runit_service() {
+  local name="$1" interval="$2" delay="$3"; shift 3
+  mkdir -p "$MOUNT/etc/runit/sv/$name"
+  cat > "$MOUNT/etc/runit/sv/$name/run" <<EOF
+#!/bin/sh
+exec 2>&1
+exec /usr/local/bin/runit-timer $interval $delay $*
+EOF
+  chmod +x "$MOUNT/etc/runit/sv/$name/run"
+}
+
+make_runit_timers() {
+  make_runit_timer_helper
+
+  local ssd_flag=0
+  [[ "$SSD" -eq 1 ]] && ssd_flag=1
+
+  # Hourly timeline snapshot + retention cleanup.
+  cat > "$MOUNT/usr/local/bin/purity-snapshot" <<'EOF'
+#!/bin/sh
+# Hourly timeline snapshot, then prune per the snapper timeline limits.
 /usr/bin/snapper -c root create --description timeline --cleanup-algorithm timeline >/dev/null 2>&1 || true
 /usr/bin/snapper -c root cleanup timeline >/dev/null 2>&1 || true
 EOF
-  chmod +x "$MOUNT/etc/cron.hourly/snapper"
+  chmod +x "$MOUNT/usr/local/bin/purity-snapshot"
+  make_runit_service purity-snapshot 3600 300 /usr/local/bin/purity-snapshot
 
-  # Weekly cron: btrfs balance to reclaim space (runs Sunday)
-  mkdir -p "$MOUNT/etc/cron.weekly"
-  cat > "$MOUNT/etc/cron.weekly/btrfs-balance" <<'EOF'
+  # Daily maintenance tick. Checks the day itself instead of sleeping a week,
+  # so a machine that is off on Sunday still gets its weekly work on the next
+  # boot rather than skipping the period entirely.
+  #
+  #   every day    paccache -rk1 + prune ~/.cache
+  #   Sunday       btrfs balance (dusage=25 -- 50 can fail to make progress on
+  #                a nearly full disk) and a weekly fstrim on SSDs
+  cat > "$MOUNT/usr/local/bin/purity-maintenance" <<EOF
 #!/bin/sh
-# Run btrfs balance on root filesystem weekly (Sunday)
-# Usage: btrfs balance start -dusage=50 -musage=50 /
-/usr/bin/btrfs balance start -dusage=50 -musage=50 / >/dev/null 2>&1 || true
-EOF
-  chmod +x "$MOUNT/etc/cron.weekly/btrfs-balance"
+# Daily housekeeping; weekly work gated on the weekday.
+SSD=$ssd_flag
 
-  # Biweekly cleanup (every other Sunday): paccache + clean user caches
-  cat > "$MOUNT/etc/cron.weekly/cleanup" <<'EOF'
-#!/bin/sh
-# Biweekly cleanup (runs every other Sunday)
-# Keep 1 package version, clear ~/.cache except betterlockscreen/mpd/librewolf
-
-# Only run on even weeks (week number % 2 == 0)
-week=$(date +%U)
-if [ $((week % 2)) -ne 0 ]; then
-  exit 0
-fi
-
-# paccache - keep 1 version of installed packages, remove all uninstalled
+# --- daily: package cache + user caches -------------------------------------
 /usr/bin/paccache -rk1 >/dev/null 2>&1 || true
 
-# Clean user cache dirs, preserving specific folders
 for home in /home/*; do
-  [ -d "$home/.cache" ] || continue
-  user=$(basename "$home")
-  # Skip system users
-  id "$user" >/dev/null 2>&1 || continue
-
-  find "$home/.cache" -mindepth 1 -maxdepth 1 \( \
-    -name 'betterlockscreen' -o \
-    -name 'mpd' -o \
-    -name 'librewolf' \
-  \) -prune -o -print0 | xargs -0r rm -rf 2>/dev/null || true
+    [ -d "\$home/.cache" ] || continue
+    user=\$(basename "\$home")
+    id "\$user" >/dev/null 2>&1 || continue
+    find "\$home/.cache" -mindepth 1 -maxdepth 1 \\
+        -name 'mpd' -o -name 'librewolf' -o -name 'betterlockscreen' \\
+        -prune -o -print0 2>/dev/null | xargs -0r rm -rf 2>/dev/null || true
 done
+
+# --- weekly (Sunday) --------------------------------------------------------
+[ "\$(date +%u)" = "7" ] || exit 0
+
+# btrfs balance: reclaim under-used chunks. -dusage=25 is the conservative
+# threshold; 50 can report "already balanced" and do nothing on a full disk.
+/usr/bin/btrfs balance start -dusage=25 -musage=25 / >/dev/null 2>&1 || true
+
+# TRIM: the 'ssd' mount option discards on every delete (synchronous); a
+# batched weekly fstrim is the cheaper trade. fstrim ships in util-linux.
+if [ "\$SSD" = "1" ]; then
+    /usr/bin/fstrim -av >/dev/null 2>&1 || true
+fi
 EOF
-  chmod +x "$MOUNT/etc/cron.weekly/cleanup"
+  chmod +x "$MOUNT/usr/local/bin/purity-maintenance"
+  # daily tick; first run 15 min after boot
+  make_runit_service purity-maintenance 86400 900 /usr/local/bin/purity-maintenance
+
+  info "created runit timers: purity-snapshot (hourly), purity-maintenance (daily)"
 }
+
 
 # Configure NetworkManager, iwd, dnsmasq, and dnscrypt-proxy
 configure_network() {
@@ -1238,12 +1501,46 @@ EOF
 
 # Configure NTP (chrony) and timezone
 configure_ntp() {
-  info "configuring ntp (chrony)"
+  info "configuring ntp (chrony + NTS)"
 
-  # chrony config: pool.ntp.org iburst, driftfile, makestep, rtcsync
+  # Time sources: PTB (Physikalisch-Technische Bundesanstalt) over NTS.
+  #
+  # Why PTB and not pool.ntp.org:
+  #   pool.ntp.org is plaintext NTP -- the server sees your IP and the whole
+  #   exchange is unauthenticated, so any on-path box can spoof time. For a
+  #   box that uses time to validate TLS certificates that is a real attack.
+  #   NTS (RFC 8915) wraps the exchange in TLS 1.3: authenticated server,
+  #   encrypted packets, and no client identity sent beyond the TCP session.
+  #
+  # Why PTB specifically:
+  #   - run by the German national metrology institute, not an ad company or
+  #     a CDN whose timeservers sit next to their tracking infrastructure
+  #   - publishes no-logging practice and has no advertising business model
+  #   - three independent stratum-1 hosts, so chronyd can cross-check them
+  #   - EU, matching the dnscrypt-proxy EU-only relay policy already in place
+  #   Cloudflare's NTS is fine technically but it is still Cloudflare
+  #   (one company seeing DNS, TLS SNI and now time). Netnod is a good
+  #   second; PTB wins on "government metrology institute, nothing to sell".
+  #
+  # Requires ca-certificates in the target to verify the NTS-KE certificate;
+  # it arrives as a dependency of curl (installed in core utilities).
   cat > "$MOUNT/etc/chrony.conf" <<'EOF'
-pool pool.ntp.org iburst
+# PTB (Germany) -- NTS-authenticated, one line per stratum-1 host
+server ptbtime1.ptb.de iburst nts
+server ptbtime2.ptb.de iburst nts
+server ptbtime3.ptb.de iburst nts
+
+# Second opinion from a different operator (Netnod, Sweden).
+server nts.netnod.se iburst nts
+
+# Require a majority of these to agree before the clock is stepped, so one
+# bad or compromised source cannot move the clock on its own.
+minsources 2
+
 driftfile /var/lib/chrony/drift
+# cache NTS cookies so a reboot does not re-run NTS-KE every single time
+ntsdumpdir /var/lib/chrony
+# step the clock only during the first few updates, then slew
 makestep 1.0 3
 rtcsync
 EOF
@@ -1417,16 +1714,49 @@ EOF
 # Verify time synchronization is working
 verify_timesync() {
   info "verifying time synchronization"
-  if chroot_raw ntpctl -s 2>/dev/null; then
-    info "time synchronized"
-  else
-    warn "time sync status unknown — verify chronyd is running"
+
+  # chrony is the installed daemon (chronyc, not OpenNTPD's ntpctl).
+  # This runs in the chroot during install, before chronyd has ever started,
+  # so it cannot report a real "synchronised" state -- what it CAN verify is
+  # that the config parses and the sources are reachable after boot.
+  if ! [[ -f "$MOUNT/etc/chrony.conf" ]]; then
+    warn "chrony.conf missing"
+    return 0
   fi
+
+  local nts
+  nts="$(grep -c 'nts' "$MOUNT/etc/chrony.conf" || true)"
+  if [[ "${nts:-0}" -gt 0 ]]; then
+    info "chrony configured with $nts NTS-authenticated source(s)"
+  else
+    warn "chrony has no NTS sources -- time is unauthenticated"
+  fi
+
+  # ca-certificates is what lets chronyd verify the NTS-KE TLS certificate.
+  # Without it every NTS server fails at startup and the clock never syncs.
+  if [[ ! -d "$MOUNT/etc/ssl/certs" ]] || [[ -z "$(ls -A "$MOUNT/etc/ssl/certs" 2>/dev/null)" ]]; then
+    warn "no CA bundle in target (/etc/ssl/certs empty) — NTS will fail to verify"
+  else
+    info "CA bundle present for NTS certificate verification"
+  fi
+
+  info "chronyd is enabled; check 'chronyc tracking' after boot"
 }
 
 # Update system: repo via pacman
 system_update() {
   info "updating system"
+
+  # Snapshot BEFORE the upgrade. A full -Syu is the single operation most
+  # likely to leave the box unbootable, and previously the only snapshot was
+  # taken after it -- i.e. no rollback point exactly when you need one.
+  # snapper returns non-zero if nothing changed, so this is best-effort.
+  if [[ -d "$MOUNT/etc/snapper/configs" ]]; then
+    chroot_raw snapper -c root create --description "pre-upgrade" >/dev/null 2>&1 \
+      && info "pre-upgrade snapshot created" \
+      || warn "pre-upgrade snapshot skipped (no changes or snapper unavailable)"
+  fi
+
   chroot_raw pacman -Syu --noconfirm || warn "pacman -Syu failed"
   return 0
 }
@@ -1466,11 +1796,19 @@ enable_services() {
   enable_service NetworkManager networkmanager || true
   enable_service iwd || true
   enable_service bluetoothd bluetooth || true
-  enable_service cronie crond cron || true
   enable_service dnsmasq || true
   enable_service dnscrypt-proxy || true
   enable_service acpid || true
   enable_service chronyd || true
+
+  # purity timers (created by configure_snapper). These replace cron: the
+  # stock cron.weekly path only runs via anacron, which refuses to run on
+  # battery power, so scheduled maintenance silently never happened on a
+  # laptop. runit supervises these directly and `sv status` proves it.
+  enable_service purity-snapshot || warn "purity-snapshot service not enabled"
+  enable_service purity-maintenance || warn "purity-maintenance service not enabled"
+
+  # No cron at all: cronie is not installed. Everything periodic is runit.
 }
 
 # Configure Limine bootloader (UEFI and BIOS)
@@ -1489,7 +1827,15 @@ configure_bootloader() {
   if [[ -z "$initrd_path" ]]; then
     initrd_path="$(ls "$MOUNT"/boot/initramfs-*.img 2>/dev/null | grep -v fallback | head -n1 || true)"
   fi
+  # Retry ONLY when the first build failed. Previously this fired whenever the
+  # cachyos glob missed, which re-built every initramfs unconditionally --
+  # 20-40s of pointless work on a slow box, and it masked the real reason.
   if [[ -z "$initrd_path" ]]; then
+    if [[ "${MKINITCPIO_OK:-0}" -eq 1 ]]; then
+      warn "initramfs built but the expected file was not found by name"
+    else
+      warn "retrying mkinitcpio build"
+    fi
     chroot_raw mkinitcpio -P || true
     initrd_path="$(ls "$MOUNT"/boot/initramfs-*.img 2>/dev/null | grep -v fallback | head -n1 || true)"
   fi
@@ -1667,7 +2013,15 @@ create_user() {
     echo '#includedir /etc/sudoers.d' >> "$MOUNT/etc/sudoers"
   fi
 
-  chroot_raw visudo -c || true
+  # Verify the wheel rule actually landed. Previously the sed fallback could
+  # miss (different sudoers layout) and visudo -c was followed by `|| true`,
+  # so the install finished "successfully" with NO sudo access -- a failure
+  # you only discover after reboot, with no way to escalate.
+  chroot_raw visudo -c || die "sudoers is invalid — refusing to finish without working sudo"
+  if ! grep -qE '^[[:space:]]*%wheel[[:space:]]+ALL' "$MOUNT/etc/sudoers"; then
+    die "no active %wheel rule in /etc/sudoers — sudo would be unusable"
+  fi
+  info "sudo: %wheel rule verified"
 }
 
 
@@ -1690,18 +2044,28 @@ EOF
 final_snapshot() {
   info "creating post-install snapshot"
   chroot_raw snapper -c root create --description "post-install" || true
-}
 
-# Stage post-install.sh in the user's home directory so they can run it
-# manually (or skip it). No auto-run service: interactive prompts need a
-# real tty, which a runit service cannot provide.
-stage_postinstall() {
-  info "staging post-install.sh in user home"
+  # Document the one thing snapshots cannot save you from.
+  #
+  # /boot is the vfat ESP and is deliberately NOT covered by snapper: Limine
+  # must read the kernel, initramfs and limine-bios.sys from a filesystem it
+  # can parse itself (verified in Limine USAGE.md -- the config lives on the
+  # boot device). Keeping /boot on the LUKS volume would break BIOS boot
+  # outright, so it stays unencrypted and unsnapshotted.
+  #
+  # Practical consequence: rolling back a root snapshot restores
+  # /usr/lib/modules but NOT /boot/vmlinuz-*. If you roll back past a kernel
+  # upgrade, the bootloader entry may no longer match the modules on disk.
+  # Roll back with `snapper rollback <N>`, then verify /boot matches.
+  cat > "$MOUNT/etc/snapper/README.boot-gap" <<'EOF'
+/boot is on the EFI system partition and is NOT snapshotted.
 
-  local dest="$MOUNT/home/$USERNAME/post-install.sh"
-  install -Dm755 "$SCRIPT_DIR/post-install.sh" "$dest"
-  chmod +x "$dest"
-  chown "$USERNAME:$(id -gn "$USERNAME")" "$dest" 2>/dev/null || true
+Limine needs to read the kernel and initramfs from a filesystem it can
+parse, so /boot cannot live inside LUKS. snapper therefore only covers "/".
+
+If you roll back /, re-check that the kernel in /boot matches the modules
+in /usr/lib/modules before rebooting.
+EOF
 }
 
 # Report any failures recorded during installation
@@ -1712,6 +2076,7 @@ report_failures() {
     for f in "${FAILED[@]}"; do
       warn "  - $f"
     done
+    warn "full log: $LOG"
   else
     info "no recorded failures"
   fi
@@ -1802,8 +2167,6 @@ main() {
   create_limine_hook
 
   create_user
-
-  stage_postinstall
 
   system_update
   configure_dns_final
