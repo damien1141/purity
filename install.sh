@@ -146,24 +146,41 @@ ensure_live_packages() {
   # covers the pre-chroot phase, the target one covers configure_repos.
   set_pacman_option /etc/pacman.conf ParallelDownloads 8
 
-  pacman -Sy --noconfirm || die "cannot sync live pacman"
+  # Full upgrade, NOT `pacman -Sy` + `pacman -S`.
+  #
+  # On the Artix ISO the live system's installed packages can be older than
+  # what the mirrors now serve. `-Sy` then `-S openssl` pulls a NEW openssl
+  # against an OLD sudo, which is exactly the failure seen in the VM:
+  #     installing openssl breaks dependency 'libssl.so=3-64' required by sudo
+  # A partial upgrade is unsupported, and here it silently cost the script
+  # parted. -Syu keeps the live environment self-consistent first.
+  pacman -Syu --noconfirm || die "cannot upgrade live system"
 
   # Packages required for partitioning, filesystems, encryption, bootloader, networking
   local pkgs=(
     curl ca-certificates parted btrfs-progs cryptsetup dosfstools e2fsprogs
     util-linux pciutils efibootmgr arch-install-scripts pacman-contrib rsync
   )
-  local need=()
-  local p
-  for p in "${pkgs[@]}"; do
-    # Check if package exists in repositories (pacman -Si succeeds)
-    if pacman -Si "$p" >/dev/null 2>&1; then
-      need+=("$p")
-    fi
+  # Install them unconditionally. The old version pre-filtered with
+  # `pacman -Si` and only installed what passed -- so when the live DB was
+  # stale or a dependency conflicted, parted was silently dropped and
+  # partitioning died with "parted: command not found". A hard dependency of
+  # the script must never be optional.
+  pacman -S --needed --noconfirm "${pkgs[@]}" \
+    || die "cannot install live packages (parted/cryptsetup are required)"
+
+  # Verify the tools that actually abort the install are present. Cheap, and
+  # it turns a crash 200 lines later into a clear message here.
+  local t
+  for t in parted cryptsetup mkfs.btrfs mkfs.vfat wipefs lsblk partprobe \
+           sgdisk blkid; do
+    command -v "$t" >/dev/null 2>&1 || die "required tool missing after install: $t"
   done
 
-  if ((${#need[@]})); then
-    pacman -S --needed --noconfirm "${need[@]}" || warn "some live packages failed"
+  # rankmirrors lives in pacman-contrib; without it mirror ranking silently
+  # degrades to "rankmirrors not available" and dead mirrors stay in place.
+  if ! command -v rankmirrors >/dev/null 2>&1; then
+    warn "rankmirrors unavailable — mirror list will not be pruned"
   fi
 }
 
@@ -308,9 +325,9 @@ detect_cpu_tier() {
   # v4: ld-linux reports x86-64-v4 as supported/searched
   elif /lib/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v4 (supported, searched)'; then
     CPU_TIER="v4"
-  elif grep -qE 'avx512f\b' "$flags"; then
+  elif printf '%s\n' "$flags" | grep -qE 'avx512f'; then
     CPU_TIER="v4"
-  elif grep -qE '\bavx2\b' "$flags"; then
+  elif printf '%s\n' "$flags" | grep -qE '\bavx2\b'; then
     CPU_TIER="v3"
   else
     CPU_TIER="generic"
