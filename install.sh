@@ -139,62 +139,98 @@ set_pacman_option() {
 ensure_live_packages() {
   info "ensuring live packages"
 
-  # ParallelDownloads is serial by default in pacman 6. The live ISO pulls a
-  # handful of packages, but the target install pulls ~32 including a 151 MiB
-  # kernel and a 337 MiB nvidia-utils, so this is the single biggest
-  # wall-clock saving in the whole installer. Set it in BOTH configs: this one
-  # covers the pre-chroot phase, the target one covers configure_repos.
+  # ParallelDownloads is serial by default in pacman 6. The target install
+  # pulls ~32 packages including a 151 MiB kernel and a 337 MiB nvidia-utils.
   set_pacman_option /etc/pacman.conf ParallelDownloads 8
 
-  # Full upgrade, NOT `pacman -Sy` + `pacman -S`.
+  # ---------------------------------------------------------------------
+  # DO NOT run `pacman -Syu` on the live ISO.
   #
-  # On the Artix ISO the live system's installed packages can be older than
-  # what the mirrors now serve. `-Sy` then `-S openssl` pulled a NEW openssl
-  # against an OLD sudo:
-  #     installing openssl breaks dependency 'libssl.so=3-64' required by sudo
-  # A partial upgrade is unsupported. -Syu keeps the live environment
-  # self-consistent first.
-  pacman -Syu --noconfirm || die "cannot upgrade live system"
+  # Two failures proved this:
+  #   a) `-Sy` + `-S openssl` pulled a NEW openssl against the ISO's OLD sudo
+  #      -> "breaks dependency 'libssl.so=3-64' required by sudo" -> the whole
+  #      transaction aborted and parted was never installed.
+  #   b) `-Syu` upgrades the ENTIRE live environment (hundreds of packages,
+  #      including linux-firmware) and gets OOM-killed: "1551 Killed".
+  #      A half-finished -Syu leaves the live system in a worse state than it
+  #      started, and costs a full ISO reboot.
+  #
+  # The live ISO ships its own pacman sync database, built at image time and
+  # therefore CONSISTENT with the packages it has installed. Installing from
+  # that DB (no -Sy) cannot trigger a partial upgrade. That is the safe path.
+  #
+  # So: install only what is genuinely missing, against the DB we already have.
+  # ---------------------------------------------------------------------
 
-  # ---------------------------------------------------------------------
-  # REQUIRED: the script cannot proceed past partitioning without these.
-  # Anything here that fails is fatal, because the alternative is a crash
-  # 200 lines later with a less obvious message.
-  #
-  # NOTE: every name here must exist on BOTH Artix and Arch. A single
-  # nonexistent name makes `pacman -S` reject the whole transaction, which
-  # is how one bad entry previously took parted down with it.
-  # ---------------------------------------------------------------------
-  local required=(
-    curl ca-certificates parted btrfs-progs cryptsetup dosfstools e2fsprogs
-    util-linux pciutils rsync
+  # Tools the script cannot proceed without. If a tool is already present we
+  # skip it entirely -- on a normal Artix ISO most of these already exist.
+  local -A tool_pkg=(
+    [parted]=parted
+    [cryptsetup]=cryptsetup
+    [mkfs.btrfs]=btrfs-progs
+    [mkfs.vfat]=dosfstools
+    [wipefs]=util-linux
+    [lsblk]=util-linux
+    [partprobe]=parted
+    [blkid]=util-linux
+    [curl]=curl
+    [rsync]=rsync
+    [lspci]=pciutils
+    [mkfs.ext4]=e2fsprogs
   )
-  pacman -S --needed --noconfirm "${required[@]}" \
-    || die "cannot install required live packages"
 
-  # ---------------------------------------------------------------------
-  # OPTIONAL: nice to have, each installed independently so one missing
-  # name cannot abort the rest.
-  #
-  #   efibootmgr           UEFI boot entries (BIOS installs do not need it)
-  #   pacman-contrib       rankmirrors (falls back to unranked mirrorlist)
+  local missing_pkgs=() t
+  for t in "${!tool_pkg[@]}"; do
+    command -v "$t" >/dev/null 2>&1 && continue
+    local p="${tool_pkg[$t]}"
+    # avoid duplicates
+    [[ " ${missing_pkgs[*]} " == *" $p "* ]] || missing_pkgs+=("$p")
+  done
+
+  if ((${#missing_pkgs[@]})); then
+    info "installing missing live tools: ${missing_pkgs[*]}"
+    # No -Sy here on purpose: use the ISO's own DB, which matches what is
+    # installed. Adding -Sy is what caused the openssl/sudo conflict.
+    if ! pacman -S --needed --noconfirm "${missing_pkgs[@]}" >/dev/null 2>&1; then
+      # DB may be absent or stale on a minimal ISO. A targeted sync is a much
+      # smaller risk than a full upgrade: we still install only these few
+      # packages, and we report clearly if it fails.
+      warn "install from bundled DB failed — refreshing database and retrying"
+      pacman -Sy >/dev/null 2>&1 || true
+      pacman -S --needed --noconfirm "${missing_pkgs[@]}" \
+        || die "cannot install required live tools: ${missing_pkgs[*]}"
+    fi
+  else
+    info "all required tools already present on the live ISO"
+  fi
+
+  # Optional helpers. Each installed independently so one failure cannot abort
+  # the run.
+  #   pacman-contrib       rankmirrors (unranked mirrorlist is acceptable)
   #   arch-install-scripts Arch-only: basestrap/fstabgen/arch-chroot
-  #   artools-base         Artix equivalent, provides basestrap/fstabgen
-  #
-  # There is a plain `chroot` fallback in chroot_raw(), so neither helper
-  # package is strictly required.
-  # ---------------------------------------------------------------------
+  #   artools-base         Artix equivalent: basestrap/fstabgen
   local opt
   for opt in efibootmgr pacman-contrib arch-install-scripts artools-base; do
+    local bin="$opt"
+    case "$opt" in
+      pacman-contrib)       bin="rankmirrors" ;;
+      arch-install-scripts) bin="arch-chroot" ;;
+      artools-base)         bin="basestrap" ;;
+      efibootmgr)           bin="efibootmgr" ;;
+    esac
+    command -v "$bin" >/dev/null 2>&1 && continue
     pacman -S --needed --noconfirm "$opt" >/dev/null 2>&1 \
       || warn "live package unavailable: $opt"
   done
 
-  # Verify the tools that actually abort the install are present. Cheap, and
-  # it turns a crash later into a clear message here.
-  local t
-  for t in parted cryptsetup mkfs.btrfs mkfs.vfat wipefs lsblk partprobe blkid; do
-    command -v "$t" >/dev/null 2>&1 || die "required tool missing after install: $t"
+  # ---------------------------------------------------------------------
+  # Verify. These are the tools whose absence previously killed the install
+  # hundreds of lines later with a confusing message.
+  # ---------------------------------------------------------------------
+  local required_bins=(parted cryptsetup mkfs.btrfs mkfs.vfat wipefs lsblk
+                       partprobe blkid curl rsync)
+  for t in "${required_bins[@]}"; do
+    command -v "$t" >/dev/null 2>&1 || die "required tool missing: $t"
   done
 
   # One of these must exist to bootstrap the target root.
@@ -203,19 +239,38 @@ ensure_live_packages() {
     die "neither basestrap (artools-base) nor pacstrap (arch-install-scripts) is available"
   fi
 
-  if ! command -v rankmirrors >/dev/null 2>&1; then
-    warn "rankmirrors unavailable — mirror list will not be pruned"
-  fi
+  command -v rankmirrors >/dev/null 2>&1 \
+    || warn "rankmirrors unavailable — mirror list will not be pruned"
 }
 
-# Verify internet connectivity by checking Artix and CachyOS mirrors
+# Verify internet connectivity against hosts that actually exist.
+#
+# mirrors.artixlinux.org was in the original check and does NOT resolve
+# (curl: (6) Could not resolve host). The old code only died if BOTH probes
+# failed, so it silently "passed" on the CachyOS host -- but it was a broken
+# probe that would have produced a misleading "no internet" on a network that
+# blocks cachyos specifically.
+#
+# Probe real, reachable endpoints, including a path that must return 200
+# (a bare host root can 404 under -f even when the mirror is healthy).
 check_internet() {
   info "checking internet"
-  if ! curl -fsSI https://mirrors.artixlinux.org >/dev/null 2>&1; then
-    if ! curl -fsSI https://mirror.cachyos.org >/dev/null 2>&1; then
-      die "no internet"
+
+  local probes=(
+    "https://artix.sakamoto.pl/"
+    "https://geo.mirror.pkgbuild.com/"
+    "https://cdn77.cachyos.org/repo/x86_64/cachyos/cachyos.db"
+    "https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos.db"
+  )
+  local u
+  for u in "${probes[@]}"; do
+    if curl -fsSI --max-time 15 "$u" >/dev/null 2>&1; then
+      info "internet ok ($u)"
+      return 0
     fi
-  fi
+  done
+
+  die "no internet — could not reach any Artix/Arch/CachyOS mirror"
 }
 
 # Rank pacman mirrors for faster downloads (uses rankmirrors from pacman-contrib)
