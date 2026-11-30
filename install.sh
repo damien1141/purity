@@ -822,9 +822,38 @@ generate_fstab() {
     die "no fstab generator (fstabgen/genfstab) — install artools-base or arch-install-scripts"
   fi
 
-  # The root entry is the one line without which nothing mounts at boot.
-  grep -q 'subvol=@' "$MOUNT/etc/fstab" \
-    || die "generated fstab has no subvol=@ root entry — refusing to continue"
+  # Verify the generated fstab is actually usable. This is the file without
+  # which nothing mounts at boot, so a silent miss means an unbootable system.
+  #
+  # Two things tripped earlier versions of this check:
+  #   1. fstabgen -U writes UUID=..., not /dev/mapper/cryptroot. Match either.
+  #   2. fields are separated by TABS, so a subvol=... Option is terminated by
+  #      a tab, not a space. Field-splitting on whitespace and testing the
+  #      option list avoids regex/tab mistakes entirely.
+  #
+  # The subvolume appears as `subvol=/@` (btrfs reports the absolute form);
+  # accept the relative `subvol=@` too.
+  local fstab="$MOUNT/etc/fstab"
+
+  [[ -s "$fstab" ]] || die "generated fstab is empty"
+
+  awk '
+    # split the options field on commas and look for subvol=@ or subvol=/@
+    function has_root_subvol(opts,   n, i, a) {
+      n = split(opts, a, ",")
+      for (i = 1; i <= n; i++) if (a[i] == "subvol=@" || a[i] == "subvol=/@") return 1
+      return 0
+    }
+    $2 == "/" && $3 == "btrfs" {
+      root_seen = 1
+      if (has_root_subvol($4)) subvol_ok = 1
+    }
+    $2 == "/boot" { boot_ok = 1 }
+    END { exit !(root_seen && subvol_ok && boot_ok) }
+  ' "$fstab" || die "fstab is unusable (need / on btrfs with subvol=@, plus /boot)"
+
+  grep -qE '^[^#]*[[:space:]]/[[:space:]]' "$fstab" \
+    || die "fstab has no root entry at all"
 
   # Add swapfile entry if created
   if [[ "$SWAP_CREATED" -eq 1 ]]; then
