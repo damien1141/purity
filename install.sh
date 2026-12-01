@@ -1517,10 +1517,20 @@ EOF
 configure_mkinitcpio() {
   info "configuring mkinitcpio"
 
+  # Always include NVMe + VMD modules so udev can settle on NVMe-only machines.
+  # Without these, `autodetect` may omit them (live env differs from target)
+  # and the `block`/`udev` hooks hang waiting for the root device to appear.
+  #   nvme*  — NVMe block driver stack
+  #   vmd    — Intel Volume Management Device; on VMD-enabled boards (e.g. MSI
+  #            Creator 16 AI Studio, Core Ultra) the NVMe SSDs sit BEHIND the
+  #            VMD controller and are invisible to the nvme driver alone. The
+  #            vmd module must load before udev settles or the namespace never
+  #            appears and boot hangs.
+  local modules="nvme nvme_core nvme_common vmd"
+
   # Add NVIDIA modules to initramfs if NVIDIA GPU (for early KMS)
-  local modules=""
   if [[ "$GPU" == "nvidia" ]]; then
-    modules="nvidia nvidia_modeset nvidia_uvm nvidia_drm"
+    modules="$modules nvidia nvidia_modeset nvidia_uvm nvidia_drm"
   fi
 
   # Hooks: base udev autodetect keyboard keymap modconf block encrypt filesystems fsck
@@ -2317,6 +2327,13 @@ configure_bootloader() {
   # silently does nothing, which was the case before.
   local crypt_opts="allow-discards,no-read-workqueue,no-write-workqueue"
   local cmdline="cryptdevice=UUID=$LUKS_UUID:cryptroot:$crypt_opts root=/dev/mapper/cryptroot rootflags=subvol=@ rw"
+  # Debug aid: set PURITY_DEBUG=1 in the installer env to drop to an initramfs
+  # shell at pre-udev (and again at post-udev) so you can run `lsblk`,
+  # `cat /proc/modules`, `dmesg` and see exactly where boot stalls.
+  # Remove once the hang is diagnosed.
+  if [[ "${PURITY_DEBUG:-0}" -eq 1 ]]; then
+    cmdline+=" debug break=pre-udev"
+  fi
   if [[ "$GPU" == "nvidia" ]]; then
     cmdline+=" nvidia_drm.modeset=1"
   fi
