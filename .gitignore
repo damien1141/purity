@@ -2,3 +2,11 @@
 home/.config/fish/fish_variables
 home/Vault/.obsidian/plugins/smart-related-notes/
 .kilo
+
+# SSH keys — never commit these
+docs/id_ed25519
+docs/id_ed25519.pub
+*.pem
+*.key
+id_rsa
+id_ed25519
