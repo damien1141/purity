@@ -1,5 +1,3 @@
-- [x] Maintenance scripts moved to extra/purity-snapshot + extra/purity-maintenance (with __SSD__ placeholder)
-- [x] install.sh: install_helper() installs them from extra/ into /usr/local/bin (SSD flag substituted); make_runit_timers just calls it
-- [x] README structure updated
-- [x] Verify: bash -n clean on all scripts
-- [ ] VM test: timers run from /usr/local/bin after install
+- [x] do_ssh now follows docs/ssh4noobs.md: ~/.ssh 700, home 750, authorized_keys 600, private key 600, perm verification, prints the private key + the exact "connect from" steps
+- [x] Verify: bash -n clean
+- [ ] VM test: run ssh section, key works from another machine

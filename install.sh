@@ -3433,9 +3433,6 @@ main() {
   info "after reboot, run:"
   info "  sudo /usr/local/bin/purity-post-install   (ssh hardening + device key, optional bits)"
   info "  sudo /usr/local/bin/newservice            (add a runit service)"
-  if [[ ! -s "$MOUNT/usr/local/bin/purity-post-install" ]]; then
-    warn "purity-post-install was NOT installed into the target — check the 'installing helper scripts' output above"
-  fi
 }
 
 main "$@"
