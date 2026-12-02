@@ -3,9 +3,55 @@
 A guide to getting SSH working on purity **after** install, without locking
 yourself out.
 
-purity installs OpenSSH already locked down. That is the problem this guide
-solves: the defaults are safe, which means **SSH does not work until you add a
-key.** Read the "You already have a problem" section first.
+purity installs OpenSSH already locked down. The defaults are safe, which means
+**only keys can log in.** If you let the installer create the device key (the
+default), you already have one and you can skip to "The key the installer made".
+If you said no, or the key step failed, read "You already have a problem".
+
+---
+
+## The key the installer made
+
+When you answer **yes** to *install and enable openssh?*, the installer asks for
+a passphrase (empty = none, typed twice) and then, after creating your user,
+generates:
+
+```
+~/.ssh/id_ed25519        private key   (600)
+~/.ssh/id_ed25519.pub    public key    (644)
+~/.ssh/authorized_keys   the same public key, already installed (600)
+```
+
+`~/.ssh` is `700`. Those permissions are not cosmetic — sshd refuses keys that
+are group/world readable, and wrong permissions are the single most common
+cause of `Permission denied (publickey)`.
+
+**Do this before you reboot:** copy the private key somewhere else (another
+machine, a USB stick, your password manager).
+
+```bash
+# on the purity machine
+cat ~/.ssh/id_ed25519
+```
+
+Then on the machine you will connect **from**, save it and lock it down:
+
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+nano ~/.ssh/id_ed25519_purity     # paste, save
+chmod 600 ~/.ssh/id_ed25519_purity
+ssh-keygen -y -f ~/.ssh/id_ed25519_purity    # verify it parses (asks for passphrase)
+```
+
+Log in with it explicitly:
+
+```bash
+ssh -i ~/.ssh/id_ed25519_purity you@your-machine
+```
+
+If you chose an empty passphrase, anyone who gets that file gets your machine.
+There is no recovery path if you lose it and have no physical access —
+see "You already have a problem".
 
 ---
 
@@ -39,6 +85,9 @@ Service: runit supervises it as `sshd`.
 ---
 
 ## You already have a problem
+
+This applies if you declined the openssh prompt's key step, or the installer
+reported `ssh: ssh-keygen failed`, or you lost the key.
 
 `PasswordAuthentication no` means:
 

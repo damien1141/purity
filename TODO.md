@@ -1,6 +1,4 @@
-- [x] Replace cron with runit-supervised timers: purity-snapshot (hourly) + purity-maintenance (daily tick, Sunday gate)
-- [x] Pre-upgrade snapper snapshot in system_update (rollback point before -Syu)
-- [x] sudoers: die if %wheel rule missing instead of finishing with no sudo
-- [x] Document /boot snapshot gap (Limine requires unencrypted, parseable ESP)
-- [x] btrfs balance weekly threshold 50 -> 25
-- [ ] VM test: full install end-to-end (NTS chain, nvidia driver bind, timers firing)
+- [x] Bug pass over new code: ask_locale/ask_keymap stdin handling (no pipe => no subshell; </dev/null => read keeps default), IFS= read for empty lines, `[[ ]] &&` last-command under set -e, empty MICROCODE guard, unknown-locale fallback no longer loops
+- [x] README updated (locale + keymap rows, what they write)
+- [x] Verify: bash -n clean, full ask_user simulation (locale/keymap/ssh/dns/audio/bt/docker all parsed from one stdin), locale.gen/locale.conf generation sim
+- [ ] VM test: full install end-to-end

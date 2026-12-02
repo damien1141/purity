@@ -44,13 +44,24 @@ DISK=""                 # Target disk device (e.g., /dev/nvme0n1)
 USERNAME=""             # Username for the primary user
 HOSTNAME=""             # System hostname
 TIMEZONE="America/Chicago"  # Default timezone
-DNSMASQ_WHITELIST=1     # Whether to use dnsmasq domain whitelist (1=yes, 0=no)
+KEYMAP="us"             # Console keymap (kbd, e.g. us, dvorak, pl)
+XKB_LAYOUT=""           # X11 layout (e.g. us, us(intl), dvorak); empty = KEYMAP
+XKB_VARIANT=""          # X11 variant (e.g. intl, alt-intl, dvorak)
+LOCALE_LANG="en_US.UTF-8"   # LANG / LC_MESSAGES
+LOCALE_TIME="zh_CN.UTF-8"   # LC_TIME (dates, times)
+LOCALE_EXTRA=""             # Extra locale vars, one per line (LC_NUMERIC=... etc)
+LOCALE_LOCALES=()           # Every locale that must be uncommented in locale.gen
+DNSMASQ_WHITELIST=0     # Whether to use dnsmasq domain whitelist (1=yes, 0=no)
 USER_PASSWORD=""        # User + LUKS password (same for both)
 SWAP_SIZE_GIB=0         # Swap size in GiB (0 = disabled)
 SWAP_CREATED=0          # Flag: whether swapfile was successfully created
 UEFI=0                  # Flag: UEFI boot detected (1) or BIOS (0)
 SSD=0                   # Flag: target disk is SSD/NVMe (1) or HDD (0)
 GPU="unknown"           # Detected GPU vendor: nvidia, amd, intel, or unknown
+GPU_DETAIL=""           # Human-readable classification, e.g. "Intel Arc (Xe2)"
+INTEL_ARC=0             # Flag: Intel Arc / Xe2 discrete GPU (needs xe, not i915)
+INTEL_LEGACY=0          # Flag: pre-Broadwell Intel iGPU (needs libva-intel-driver)
+AMD_LEGACY=0            # Flag: pre-GCN AMD GPU (radeon, not amdgpu)
 NVIDIA_LEGACY=0         # Flag: pre-Turing card. nvidia-open does not support these.
 NVIDIA_MODULE=""        # Chosen prebuilt nvidia kernel module (empty = dkms)
 NVIDIA_UTILS=""         # Matching userspace pkg: nvidia-utils or nvidia-580xx-utils
@@ -69,6 +80,11 @@ BOOT_PART=""            # Boot partition device path
 ROOT_PART=""            # Root (LUKS) partition device path
 LUKS_UUID=""            # UUID of the LUKS partition (for kernel cmdline)
 INSTALL_SSH=1           # Whether to install openssh (1=yes, 0=no)
+SSH_KEY_PASSPHRASE=""   # Passphrase for the generated device key (empty = none)
+SSH_KEY_CREATED=0       # Flag: a device key was generated and authorized
+INSTALL_AUDIO=1         # Whether to install the PipeWire audio stack (1=yes, 0=no)
+INSTALL_BLUETOOTH=1     # Whether to install bluez + pairing agent (1=yes, 0=no)
+INSTALL_DOCKER=0        # Whether to install docker + docker-runit (1=yes, 0=no)
 FAILED=()               # Array of failure messages for final report
 CLEANED_UP=0            # Flag: cleanup already performed (prevents double-unmount)
 MKINITCPIO_OK=0         # Flag: first mkinitcpio -P build succeeded
@@ -307,20 +323,96 @@ rank_mirrors() {
   fi
 }
 
+# Classify the GPU beyond the vendor, and pick the CPU microcode.
+#
+# Why classification matters here: the vendor alone does not tell you which
+# kernel driver or userspace driver binds. Intel in particular split three ways
+# that all report as "Intel Corporation ... VGA compatible controller":
+#   pre-Broadwell iGPU  -> i915 + libva-intel-driver (intel-media-driver does
+#                          NOT support these despite what its name suggests)
+#   Broadwell..Alder L. -> i915 + intel-media-driver
+#   Arc / Xe2 discrete  -> xe   + intel-media-driver (i915 cannot bind these)
+# AMD split the same way at GCN: pre-GCN needs radeon, GCN/RDNA needs amdgpu.
+#
+# Detection is on the PCI vendor ID lspci always prints ([8086:xxxx] Intel,
+# [1002:xxxx] AMD/ATI, [10de:xxxx] NVIDIA), which is definitive even when the
+# live ISO's pci.ids is too old to know the card, plus the pci.ids device name
+# ("DG2 [Arc A770]", "Radeon RX 7900", "HD Graphics 4000") for the generation.
+# Only display-class devices are looked at (VGA / 3D / display), so an NVIDIA
+# dGPU in a hybrid box does not mask the Intel iGPU that drives the panel.
+detect_gpu_class() {
+  local dpy
+  dpy="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d controller|display controller' || true)"
+  [[ -n "$dpy" ]] || { GPU_DETAIL="unknown (no display device seen)"; return 0; }
+
+  # --- Intel -----------------------------------------------------------
+  # ID first, like AMD/NVIDIA below: [8086:xxxx] is definitive even when the
+  # live ISO's pci.ids is too old to print a marketing name.
+  if printf '%s\n' "$dpy" | grep -Eqi '\[8086:[0-9a-f]{4}\]|\bintel\b'; then
+    GPU="intel"
+    # Arc / Xe2: DG2 (Alchemist) and Xe2 (Battlemage) dies, plus the marketing
+    # names. Matched on the name because the ID list keeps growing.
+    if printf '%s\n' "$dpy" | grep -Eiq '\bDG[12]\b|\bArc\b|\bXe2\b|\bBattlemage\b|\bAlchemist\b'; then
+      INTEL_ARC=1
+      GPU_DETAIL="Intel Arc (Xe/Hybrid discrete) — xe driver"
+    else
+      # Pre-Broadwell: Iron Lake, Sandy Bridge, Ivy Bridge, Haswell, Broadwell.
+      # Matched on the marketing name in pci.ids, which is what lspci prints;
+      # the PCI ID route was dropped because an old pci.ids in the live ISO
+      # prints numeric IDs for these and the name list still covers them.
+      if printf '%s\n' "$dpy" | grep -Eiq \
+        '\bIron Lake\b|\bSandy Bridge\b|\bIvy Bridge\b|\bHaswell\b|\bBroadwell\b|\bHD Graphics([[:space:]]*[2-5][0-9]{3})?\b|\bUMA Graphics\b'; then
+        INTEL_LEGACY=1
+        GPU_DETAIL="Intel iGPU (pre-Broadwell) — i915 + libva-intel-driver"
+      else
+        GPU_DETAIL="Intel iGPU (Broadwell or newer) — i915 + intel-media-driver"
+      fi
+    fi
+    return 0
+  fi
+
+  # --- AMD / ATI -------------------------------------------------------
+  # The IDs are checked before the names on purpose: lspci prints the numeric
+  # [1002:xxxx] ID even when pci.ids is too old to know the card, and an old
+  # live ISO would otherwise call a pre-GCN part "AMD/ATI ... [1002:68f9]"
+  # with no marketing name to match.
+  if printf '%s\n' "$dpy" | grep -Eqi '\[1002:[0-9a-f]{4}\]|\b(amd|ati)\b|\bradeon\b'; then
+    GPU="amd"
+    # Pre-GCN (Terascale/VLIW): the radeon kernel driver, no Vulkan, and
+    # amdgpu cannot bind these. The regexp requires model digits, so GCN-era
+    # "Radeon RX" / "Radeon Pro" names never match and fall through to amdgpu.
+    if printf '%s\n' "$dpy" | grep -Eiq \
+      '\bRadeon[[:space:]]*(HD[[:space:]]*[2-6][0-9]{3}|X[0-9]{3,4}|9[0-9]{3}[A-Z]?)\b|\bFirePro\b|\bFireGL\b|\bRage\b|\bMach64\b|\bCedar\b|\bCaicos\b|\bTurks\b|\bBarts\b|\bJuniper\b|\bCypress\b|\bHemlock\b|\bPark\b|\bWrestler\b|\bOnto\b'; then
+      AMD_LEGACY=1
+      GPU_DETAIL="AMD GPU (pre-GCN) — radeon driver"
+    else
+      GPU_DETAIL="AMD GPU (GCN/RDNA) — amdgpu driver"
+    fi
+    return 0
+  fi
+
+  # --- NVIDIA ----------------------------------------------------------
+  # Same ID-first rule: [10de:xxxx] is definitive.
+  if printf '%s\n' "$dpy" | grep -Eqi '\[10de:[0-9a-f]{4}\]|\bnvidia\b'; then
+    GPU="nvidia"
+    detect_nvidia_legacy   # prints its own "nvidia: ..." line
+    GPU_DETAIL="NVIDIA (legacy=${NVIDIA_LEGACY:-0})"
+    return 0
+  fi
+
+  GPU="unknown"
+  GPU_DETAIL="unknown"
+  warn "gpu: no known display vendor in lspci output"
+  return 0
+}
+
 # Detect GPU vendor, generation, and CPU microcode requirement
 detect_hardware() {
   info "detecting hardware"
 
   # GPU detection via lspci
   if command -v lspci >/dev/null 2>&1; then
-    if lspci -nn | grep -Eiq 'nvidia'; then
-      GPU="nvidia"
-      detect_nvidia_legacy
-    elif lspci -nn | grep -Eiq 'amd|radeon'; then
-      GPU="amd"
-    elif lspci -nn | grep -Eiq 'intel'; then
-      GPU="intel"
-    fi
+    detect_gpu_class
   else
     warn "lspci missing, gpu detection skipped"
   fi
@@ -332,11 +424,35 @@ detect_hardware() {
     MICROCODE="intel-ucode"
   fi
 
-  info "gpu: $GPU"
+  info "gpu: ${GPU_DETAIL:-$GPU}"
   info "microcode: $MICROCODE"
 
   # CPU architecture tier (CachyOS x86-64-v3/v4/znver4)
   detect_cpu_tier
+
+  # Print the kernel that will be installed. The choice is tier-dependent and
+  # was previously only visible after the fact (or not at all when a tiered
+  # repo was missing and the install silently fell through to generic).
+  local k tier_repo
+  k="$(pick_kernel_pkg)"
+  if [[ "$CPU_TIER_REPO" -eq 1 ]]; then tier_repo="yes"; else tier_repo="no"; fi
+  info "kernel: ${k:-unknown} (cpu tier: $CPU_TIER, tiered repo: $tier_repo)"
+}
+
+# The kernel package install_official_packages will try first.
+#
+# Single source of truth on purpose: the install path and the "kernel:" line
+# printed during detection must not be able to disagree.
+pick_kernel_pkg() {
+  if [[ "$CPU_TIER_REPO" -eq 1 ]]; then
+    case "$CPU_TIER" in
+      v3|v4)   printf '%s' "linux-cachyos-bore-lto" ;;
+      znver4)  printf '%s' "linux-cachyos-bore" ;;
+      *)       printf '%s' "linux-cachyos-bore" ;;
+    esac
+  else
+    printf '%s' "linux-cachyos-bore"
+  fi
 }
 
 # Does this NVIDIA card need the proprietary driver instead of nvidia-open?
@@ -453,6 +569,214 @@ detect_cpu_tier() {
   fi
 }
 
+# Locale selection: LANG/LC_MESSAGES (what apps speak), LC_TIME (dates/times),
+# and any extra LC_* overrides.
+#
+# The first three presets are the common shapes:
+#   1) English everything except Chinese time/date   (the old hardcoded default)
+#   2) English everything
+#   3) English + Spanish bilingual
+# plus single-language presets and a fully custom path.
+#
+# Every locale referenced is uncommented in /etc/locale.gen before locale-gen
+# runs, or it would be missing at boot and apps would fall back to C.
+ask_locale() {
+  local input
+  local presets=(
+    "en_US.UTF-8|English messages, Chinese time/date (zh_CN.UTF-8)|zh_CN.UTF-8|"
+    "en_US.UTF-8|English everything|"
+    "en_US.UTF-8|English + Spanish bilingual (es_ES.UTF-8)|es_ES.UTF-8|"
+    "de_DE.UTF-8|German (de_DE.UTF-8)|"
+    "fr_FR.UTF-8|French (fr_FR.UTF-8)|"
+    "es_ES.UTF-8|Spanish (es_ES.UTF-8)|"
+    "it_IT.UTF-8|Italian (it_IT.UTF-8)|"
+    "pt_BR.UTF-8|Portuguese Brazil (pt_BR.UTF-8)|"
+    "ja_JP.UTF-8|Japanese (ja_JP.UTF-8)|"
+    "ko_KR.UTF-8|Korean (ko_KR.UTF-8)|"
+    "zh_CN.UTF-8|Chinese Simplified (zh_CN.UTF-8)|"
+    "ru_RU.UTF-8|Russian (ru_RU.UTF-8)|"
+    "pl_PL.UTF-8|Polish (pl_PL.UTF-8)|"
+    "nl_NL.UTF-8|Dutch (nl_NL.UTF-8)|"
+    "sv_SE.UTF-8|Swedish (sv_SE.UTF-8)|"
+    "custom|Custom..."
+  )
+
+  while true; do
+    read -rp "locale [1] (? = list): " input || input=""
+    [[ -z "$input" ]] && input="1"
+
+    if [[ "$input" == "?" ]]; then
+      printf '\nLocale presets (LANG | description):\n'
+      local i=1 p lang desc
+      for p in "${presets[@]}"; do
+        lang="${p%%|*}"; desc="${p#*|}"; desc="${desc%%|*}"
+        printf '  %2d) %-12s %s\n' "$i" "$lang" "$desc"
+        i=$((i + 1))
+      done
+      printf '\nPick a number, or type a locale like en_US.UTF-8.\n\n'
+      continue
+    fi
+
+    if [[ "$input" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#presets[@]} )); then
+      local chosen="${presets[$((input - 1))]}"
+      if [[ "${chosen%%|*}" == "custom" ]]; then
+        ask_locale_custom
+        return 0
+      fi
+      LOCALE_LANG="${chosen%%|*}"
+      chosen="${chosen#*|}"; LOCALE_TIME="${chosen%%|*}"
+      chosen="${chosen#*|}"; LOCALE_TIME="${chosen%%|*}"
+      LOCALE_EXTRA=""
+      LOCALE_LOCALES=("$LOCALE_LANG")
+      [[ -n "$LOCALE_TIME" ]] && LOCALE_LOCALES+=("$LOCALE_TIME")
+      locale_emit
+      return 0
+    fi
+
+    # typed locale name
+    if [[ "$input" =~ ^[a-z]{2,3}_[A-Z]{2}(\.UTF-8)?$ ]]; then
+      LOCALE_LANG="$input"
+      LOCALE_TIME=""
+      LOCALE_EXTRA=""
+      LOCALE_LOCALES=("$LOCALE_LANG")
+      locale_emit
+      return 0
+    fi
+
+    # anything else (a typo, a bare "en", a number out of range): default
+    if [[ "$input" =~ ^[0-9]+$ ]]; then
+      warn "locale '$input' is not in the list, using preset 1"
+    else
+      warn "unknown locale '$input', using preset 1"
+    fi
+    LOCALE_LANG="en_US.UTF-8"
+    LOCALE_TIME="zh_CN.UTF-8"
+    LOCALE_EXTRA=""
+    LOCALE_LOCALES=("$LOCALE_LANG" "$LOCALE_TIME")
+    locale_emit
+    return 0
+  done
+}
+
+# Fully custom: LANG, LC_TIME and any extra LC_* vars.
+ask_locale_custom() {
+  local input
+  LOCALE_LANG=""; LOCALE_TIME=""; LOCALE_EXTRA=""; LOCALE_LOCALES=()
+  read -rp "LANG (messages/sorting) [en_US.UTF-8]: " input || input=""
+  LOCALE_LANG="${input:-en_US.UTF-8}"
+  LOCALE_LOCALES=("$LOCALE_LANG")
+
+  read -rp "LC_TIME (dates/times) [same as LANG]: " input || input=""
+  LOCALE_TIME="$input"
+  [[ -n "$LOCALE_TIME" ]] && LOCALE_LOCALES+=("$LOCALE_TIME")
+
+  read -rp "extra LC_* vars (e.g. LC_NUMERIC=de_DE.UTF-8, blank for none): " input || input=""
+  LOCALE_EXTRA="$input"
+  if [[ -n "$LOCALE_EXTRA" ]]; then
+    local pair loc
+    for pair in $LOCALE_EXTRA; do
+      loc="${pair#*=}"
+      [[ -n "$loc" ]] && LOCALE_LOCALES+=("$loc")
+    done
+  fi
+
+  locale_emit
+}
+
+# Hand the locale choice back to the caller. ask_locale may run in a subshell
+# (the caller pipes the answer in), so the values go through a temp file that
+# ask_user reads back -- a plain assignment would die with the subshell.
+locale_emit() {
+  info "locale: LANG=$LOCALE_LANG${LOCALE_TIME:+ LC_TIME=$LOCALE_TIME}${LOCALE_EXTRA:+, extras: $LOCALE_EXTRA}"
+  local out="${PURITY_LOCALE_OUT:-/dev/null}"
+  {
+    printf '%s\n' "$LOCALE_LANG"
+    printf '%s\n' "$LOCALE_TIME"
+    printf '%s\n' "$LOCALE_EXTRA"
+    printf '%s\n' "${LOCALE_LOCALES[*]}"
+  } > "$out"
+}
+
+# Console keymap (kbd) and X11 layout (xkb) for the target.
+#
+# Two different systems, and both are needed for a desktop later:
+#   /etc/vconsole.conf  KEYMAP=...        the tty you actually type at
+#   X11                 layout/variant    what a WM/compositor will use
+# They are asked together because nobody wants to answer twice.
+#
+# `?` prints the common set. Anything else is taken verbatim and validated
+# against the live ISO's keymap list, so a typo is caught now instead of
+# producing a box with a keyboard that types garbage.
+ask_keymap() {
+  local input
+  # keymap|description|xkb variant (empty = same as keymap).
+  # The console keymap and the X11 variant are NOT the same namespace: kbd
+  # ships us / dvorak / pl / de / fr, while the intl and AltGr layers only
+  # exist as xkb variants of us. So the common list pairs them explicitly
+  # instead of assuming one name works for both.
+  local common=(
+    "us|QWERTY (US)|"
+    "us|QWERTY international (US, dead keys for accents)|intl"
+    "us|QWERTY international, AltGr layer (right Alt = level 3)|alt-intl"
+    "dvorak|Dvorak|"
+    "dvorak|Dvorak international (dead keys)|intl"
+    "mac-us|Macintosh US|mac"
+    "pl|Polish (QWERTY, Latin)|"
+    "de|German (QWERTZ)|"
+    "fr|French (AZERTY)|"
+  )
+  local keymap="us" xkb_layout="us" xkb_variant=""
+
+  while true; do
+    read -rp "keyboard layout [us] (? = common list): " input || input=""
+    [[ -z "$input" ]] && break
+
+    if [[ "$input" == "?" ]]; then
+      printf '\nCommon layouts (console keymap | description):\n'
+      local i=1 c key desc
+      for c in "${common[@]}"; do
+        key="${c%%|*}"; desc="${c#*|}"; desc="${desc%%|*}"
+        printf '  %d) %-8s %s\n' "$i" "$key" "$desc"
+        i=$((i + 1))
+      done
+      printf '\nPick a number, type a keymap name (us, dvorak, pl, ...), or Enter for us.\n\n'
+      continue
+    fi
+
+    # numeric shortcut into the common list -> "keymap|desc|variant"
+    if [[ "$input" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#common[@]} )); then
+      local chosen="${common[$((input - 1))]}"
+      keymap="${chosen%%|*}"
+      chosen="${chosen#*|}"; xkb_variant="${chosen#*|}"; xkb_variant="${xkb_variant%%|*}"
+      xkb_layout="$keymap"
+    else
+      # typed form: name, or name(variant) for the xkb side
+      keymap="${input%%(*}"
+      xkb_layout="$keymap"
+      xkb_variant=""
+      if [[ "$input" == *"("*")" ]]; then
+        xkb_variant="${input#*(}"; xkb_variant="${xkb_variant%)}"
+      fi
+    fi
+
+    # console keymap must exist as a kbd map
+    if ! find /usr/share/kbd/keymaps -name "${keymap}.map.gz" -print -quit 2>/dev/null | grep -q .; then
+      warn "keymap '$keymap' not found in /usr/share/kbd/keymaps, using us"
+      keymap="us"; xkb_layout="us"; xkb_variant=""
+    fi
+
+    [[ -n "$xkb_layout" ]] || xkb_layout="$keymap"
+    break
+  done
+
+  # printf, not a bare assignment: a pipeline (printf ... | ask_keymap) runs
+  # this function in a subshell, and the caller reads the three values back
+  # from the file. The assignment alone would be lost with the subshell.
+  printf '%s\n%s\n%s\n' "$keymap" "$xkb_layout" "$xkb_variant" > "${PURITY_KEYMAP_OUT:-/dev/null}"
+  info "keymap: $keymap${xkb_variant:+ (x11 variant: $xkb_variant)}"
+}
+
+
 # Prompt user for installation parameters (username, hostname, swap, password, timezone, dnsmasq)
 ask_user() {
   local input
@@ -502,16 +826,75 @@ ask_user() {
     TIMEZONE="America/Chicago"
   fi
 
+  # Locale: presets + custom (sets LANG/LC_TIME/LC_*). ask_locale runs in a
+  # command substitution (so its own stdout cannot pollute the prompt stream),
+  # so the result is handed back through a temp file that is read here.
+  # ask_locale writes the four values to $PURITY_LOCALE_OUT. It is called
+  # WITHOUT a pipe (piping would run it in a subshell, and its `read` would
+  # eat the ssh/dns/audio answers that follow in this function's stdin) and
+  # with its own stdin on /dev/null: `read` fails on EOF, and ask_locale keeps
+  # the default preset instead of consuming the next answer.
+  local _lf="$WORKDIR/locale.$$"
+  : > "$_lf"
+  PURITY_LOCALE_OUT="$_lf" ask_locale < /dev/null
+  {
+    IFS= read -r LOCALE_LANG
+    IFS= read -r LOCALE_TIME
+    IFS= read -r LOCALE_EXTRA
+    IFS= read -r _loc_line
+    LOCALE_LOCALES=($_loc_line)
+  } < "$_lf"
+  rm -f "$_lf"
+
+  # Keyboard layout: ? lists the common ones, anything else is used verbatim.
+  # Same command-substitution + temp-file handback as the locale above.
+  local _kf="$WORKDIR/keymap.$$"
+  : > "$_kf"
+  PURITY_KEYMAP_OUT="$_kf" ask_keymap < /dev/null
+  { IFS= read -r KEYMAP; IFS= read -r XKB_LAYOUT; IFS= read -r XKB_VARIANT; } < "$_kf"
+  rm -f "$_kf"
+
   # SSH: install and enable openssh (default yes)
   read -rp "install and enable openssh? [Y/n]: " input || die "eof/aborted"
   if [[ "$input" =~ ^[Nn]$ ]]; then
     INSTALL_SSH=0
+  else
+    # sshd is keys-only (see install_ssh and docs/ssh4noobs.md), so a box with
+    # no key at all can never be logged into. Generate one here, in the user's
+    # home, and authorize it -- otherwise the only way in is physical access.
+    read -rsp "passphrase for the new ssh key (empty for none): " SSH_KEY_PASSPHRASE || die "eof/aborted"
+    echo
+    read -rsp "confirm key passphrase: " input || die "eof/aborted"
+    echo
+    [[ "$SSH_KEY_PASSPHRASE" == "$input" ]] || die "key passphrases do not match"
   fi
 
-  # dnsmasq whitelist: enable domain blocking (default yes)
-  read -rp "enable dnsmasq whitelist (blocks non-whitelisted domains)? [Y/n]: " input || die "eof/aborted"
-  if [[ "$input" =~ ^[Nn]$ ]]; then
+  # dnsmasq whitelist: enable domain blocking (default no)
+  read -rp "enable dnsmasq whitelist (blocks non-whitelisted domains)? [y/N]: " input || die "eof/aborted"
+  if [[ "$input" =~ ^[Yy]$ ]]; then
+    DNSMASQ_WHITELIST=1
+  else
     DNSMASQ_WHITELIST=0
+  fi
+
+  # Audio stack: pipewire + pipewire-pulse + wireplumber (default yes)
+  read -rp "install audio stack (pipewire + wireplumber)? [Y/n]: " input || die "eof/aborted"
+  if [[ "$input" =~ ^[Nn]$ ]]; then
+    INSTALL_AUDIO=0
+  fi
+
+  # Bluetooth: bluez + pairing agent (default yes)
+  read -rp "install bluetooth (bluez + pairing agent)? [Y/n]: " input || die "eof/aborted"
+  if [[ "$input" =~ ^[Nn]$ ]]; then
+    INSTALL_BLUETOOTH=0
+  fi
+
+  # Docker: engine + runit service (default no)
+  read -rp "install docker (engine + runit service)? [y/N]: " input || die "eof/aborted"
+  if [[ "$input" =~ ^[Yy]$ ]]; then
+    INSTALL_DOCKER=1
+  else
+    INSTALL_DOCKER=0
   fi
 }
 
@@ -554,7 +937,11 @@ select_disk() {
   info "uefi: $UEFI"
 }
 
-# Final confirmation before destructive partitioning
+# Final confirmation before destructive partitioning.
+#
+# Runs AFTER select_disk on purpose: you pick the target first, then type YES
+# for the disk actually named on screen. Confirming before the disk is chosen
+# means the destructive answer is given before there is anything to look at.
 confirm_format() {
   printf '\n\e[1;31mWARNING: %s will be completely erased.\e[0m\n' "$DISK"
   printf '\e[1;31mLUKS + btrfs + new partitions will be written.\e[0m\n\n'
@@ -1272,7 +1659,6 @@ install_first_found() {
 
 # Install all official repository packages by category
 install_official_packages() {
-  info "installing kernel"
   # Kernel selection is tier-aware. Package naming (verified 2026-09-27 from the
   # live DBs, NOT assumed):
   #   v3/v4   linux-cachyos-bore-lto (+ -headers, -nvidia-open)
@@ -1282,20 +1668,20 @@ install_official_packages() {
   # Tiered repos do NOT suffix packages with -v3/-v4/-znver4; the tier is baked
   # into the package's arch field (x86_64_v3 etc.) and the repo name is enough.
   local kernel_pkg="" kernel_headers_pkg="" nv_kernel_pkg=""
-  if [[ "$CPU_TIER_REPO" -eq 1 ]]; then
-    case "$CPU_TIER" in
-      v3|v4)
-        kernel_pkg="linux-cachyos-bore-lto"
-        kernel_headers_pkg="linux-cachyos-bore-lto-headers"
-        nv_kernel_pkg="linux-cachyos-bore-lto-nvidia-open"
-        ;;
-      znver4)
-        kernel_pkg="linux-cachyos-bore"
-        kernel_headers_pkg="linux-cachyos-bore-headers"
-        nv_kernel_pkg="linux-cachyos-bore-nvidia-open"
-        ;;
-    esac
-  fi
+  # Single source of truth for the kernel name: detect_hardware already
+  # printed this exact value as "kernel: ...", and the two must not disagree.
+  kernel_pkg="$(pick_kernel_pkg)"
+  case "$kernel_pkg" in
+    linux-cachyos-bore-lto)
+      kernel_headers_pkg="linux-cachyos-bore-lto-headers"
+      nv_kernel_pkg="linux-cachyos-bore-lto-nvidia-open"
+      ;;
+    *)
+      kernel_headers_pkg="linux-cachyos-bore-headers"
+      nv_kernel_pkg="linux-cachyos-bore-nvidia-open"
+      ;;
+  esac
+  info "installing kernel: $kernel_pkg"
 
   # ---------------------------------------------------------------------
   # initramfs provider MUST be installed BEFORE any kernel.
@@ -1332,36 +1718,87 @@ install_official_packages() {
   # artix-runit and bluetooth-runit do not exist; the real meta is `base`
   # (installed by strap_base) and the bluetooth service dir comes from
   # bluez-runit. networkmanager-runit/iwd-runit/etc are the real package names.
+  #
+  # bluez-runit is only pulled in when bluetooth was not declined: it is the
+  # service dir `enable_service bluetoothd` needs, and installing it on a box
+  # that asked for no bluetooth would leave a supervised daemon running.
   info "installing runit service packages"
-  install_pkgs \
-    dbus-runit elogind-runit networkmanager-runit iwd-runit \
-    bluez-runit dnsmasq-runit dnscrypt-proxy-runit \
-    acpid-runit chrony-runit || true
+  local svc_pkgs=(
+    dbus-runit elogind-runit networkmanager-runit iwd-runit
+    dnsmasq-runit dnscrypt-proxy-runit acpid-runit chrony-runit
+  )
+  if [[ "$INSTALL_BLUETOOTH" -eq 1 ]]; then
+    svc_pkgs+=(bluez-runit)
+  fi
+  install_pkgs "${svc_pkgs[@]}" || true
 
   info "installing network stack"
   install_pkgs networkmanager iwd dnsmasq dnscrypt-proxy chrony || true
   # no networkmanager-iwd package: the iwd backend is selected by
   # /etc/NetworkManager/conf.d/99-iwd.conf (configure_network already writes it)
 
-  info "installing pipewire"
-  install_pkgs \
-    pipewire pipewire-alsa pipewire-audio pipewire-pulse pipewire-jack \
-    wireplumber gst-plugin-pipewire rtkit libpulse || true
+  # Audio stack (optional). Skipped entirely when declined in ask_user: no
+  # packages, no config dirs, no services.
+  if [[ "$INSTALL_AUDIO" -eq 1 ]]; then
+    info "installing pipewire"
+    install_pkgs \
+      pipewire pipewire-alsa pipewire-audio pipewire-pulse pipewire-jack \
+      wireplumber gst-plugin-pipewire rtkit libpulse || true
+
+    # Per-user runit session provider. dbus-runit ships
+    # /etc/runit/user/sv/dbus but nothing starts a per-user runsvdir without
+    # one of these; pipewire and wireplumber are per-user services (see
+    # setup_audio_services) and would never run. userspawn-runit and
+    # turnstile-runit both provide init-userspawn and conflict with each
+    # other, so take whichever exists.
+    if pacman -Si userspawn-runit >/dev/null 2>&1; then
+      install_pkgs userspawn-runit || true
+    elif pacman -Si turnstile-runit >/dev/null 2>&1; then
+      install_pkgs turnstile-runit || true
+    else
+      warn "neither userspawn-runit nor turnstile-runit is available"
+      FAILED+=("missing: userspawn-runit (per-user runit session)")
+    fi
+
+    # pipewire-pulse/pipewire-alsa ship
+    # /etc/pipewire/pipewire-pulse.conf.d and /etc/pipewire/pipewire.conf.d,
+    # but pipewire itself only ships /usr/share/pipewire/*.conf -- without the
+    # .d dirs in /etc, the pipewire-pulse.conf.d snippet is silently ignored.
+    mkdir -p "$MOUNT/etc/pipewire/pipewire.conf.d" \
+             "$MOUNT/etc/pipewire/pipewire-pulse.conf.d" \
+             "$MOUNT/etc/wireplumber/wireplumber.conf.d"
+  else
+    info "skipping audio stack"
+  fi
+
+  # Docker (optional, default no). docker-runit is the service dir
+  # `enable_service docker` needs.
+  if [[ "$INSTALL_DOCKER" -eq 1 ]]; then
+    info "installing docker"
+    install_pkgs docker docker-runit || warn "docker install failed"
+  else
+    info "skipping docker"
+  fi
 
   # No Xorg, no window manager, no compositor: this is a CLI-only base.
   # Add a session yourself once the box boots (xorg-server + your WM).
   info "installing CLI apps from official repos"
-  install_pkgs \
-    bluez bluez-utils \
-    xdg-utils xdg-user-dirs gvfs polkit fontconfig eza \
-    fastfetch aura || true
+  local cli_pkgs=(
+    xdg-utils xdg-user-dirs gvfs polkit fontconfig eza fastfetch aura
+  )
+  if [[ "$INSTALL_BLUETOOTH" -eq 1 ]]; then
+    cli_pkgs+=(bluez bluez-utils)
+  fi
+  install_pkgs "${cli_pkgs[@]}" || true
 
   info "installing music stack (official repos)"
   install_pkgs mpd ncmpcpp starship || true
 
   info "installing gpu/cpu hardware packages"
   install_pkgs mesa vulkan-icd-loader || true
-  install_pkgs "$MICROCODE" || true
+  if [[ -n "$MICROCODE" ]]; then
+    install_pkgs "$MICROCODE" || true
+  fi
 
   # GPU-specific packages
   case "$GPU" in
@@ -1437,11 +1874,30 @@ install_official_packages() {
     amd)
       # libva-mesa-driver and mesa-vdpau are provides of `mesa`, not package
       # names; mesa is installed above and carries the radeonsi VA-API/VDPAU
-      # drivers. mesa-vulkan-drivers has no equivalent at all.
+      # drivers. vulkan-radeon is the amdgpu Vulkan driver; pre-GCN parts
+      # (radeon kernel driver) have no Vulkan driver, so it is a no-op there.
       install_pkgs vulkan-radeon vulkan-mesa-layers || true
+      if [[ "$AMD_LEGACY" -eq 1 ]]; then
+        info "amd userspace: radeon (pre-GCN, no Vulkan)"
+      fi
       ;;
     intel)
-      install_pkgs vulkan-intel intel-media-driver libva-intel-driver || true
+      # Three different userspace stacks depending on the generation, all
+      # under the same "Intel" vendor string (see detect_gpu_class):
+      #   Arc / Xe2        -> intel-media-driver (xe kernel driver)
+      #   Broadwell+ iGPU  -> intel-media-driver (i915)
+      #   pre-Broadwell    -> libva-intel-driver (i915; intel-media-driver
+      #                       does NOT support these despite the name)
+      # vulkan-intel covers every Intel Vulkan-capable generation; the
+      # pre-Broadwell parts have no Vulkan driver at all, so it is a no-op
+      # there but harmless.
+      install_pkgs vulkan-intel || true
+      if [[ "$INTEL_LEGACY" -eq 1 ]]; then
+        install_pkgs libva-intel-driver || true
+      else
+        install_pkgs intel-media-driver libva-intel-driver || true
+      fi
+      info "intel userspace: $([[ "$INTEL_ARC" -eq 1 ]] && echo 'intel-media-driver (Arc/Xe)' || { [[ "$INTEL_LEGACY" -eq 1 ]] && echo 'libva-intel-driver (pre-Broadwell)' || echo 'intel-media-driver (i915)'; })"
       ;;
   esac
 
@@ -1464,18 +1920,54 @@ install_official_packages() {
 configure_locale_hostname() {
   info "configuring locale/hostname"
 
-  # Enable US English and Chinese locales
-  sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$MOUNT/etc/locale.gen" || true
-  sed -i 's/^#zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' "$MOUNT/etc/locale.gen" || true
+  # Uncomment every selected locale in locale.gen, then generate them. A
+  # locale that is referenced in locale.conf but never generated is missing
+  # at boot and every app silently falls back to C.
+  local loc
+  for loc in "${LOCALE_LOCALES[@]}"; do
+    [[ -n "$loc" ]] || continue
+    if grep -qE "^#?[[:space:]]*${loc//./\\\\.}[[:space:]]+UTF-8" "$MOUNT/etc/locale.gen"; then
+      sed -i -E "s|^#?[[:space:]]*${loc//./\\\\.}[[:space:]]+UTF-8|${loc} UTF-8|" \
+        "$MOUNT/etc/locale.gen"
+    else
+      # not in the shipped locale.gen (e.g. a newer locale): append it
+      printf '%s UTF-8\n' "$loc" >> "$MOUNT/etc/locale.gen"
+    fi
+  done
   chroot_raw locale-gen || true
 
-  # System locale: English messages, Chinese time format
-  cat > "$MOUNT/etc/locale.conf" <<EOF
-LANG=en_US.UTF-8
-LC_MESSAGES=en_US.UTF-8
-LC_TIME=zh_CN.UTF-8
+  # System locale: LANG + LC_MESSAGES from the chosen language, LC_TIME from
+  # the time preset, plus any custom LC_* extras.
+  {
+    echo "LANG=$LOCALE_LANG"
+    echo "LC_MESSAGES=$LOCALE_LANG"
+    if [[ -n "$LOCALE_TIME" ]]; then echo "LC_TIME=$LOCALE_TIME"; fi
+    if [[ -n "$LOCALE_EXTRA" ]]; then printf '%s\n' "$LOCALE_EXTRA"; fi
+  } > "$MOUNT/etc/locale.conf"
+  # Console keymap. The keymap hook in mkinitcpio reads this at boot, so the
+  # LUKS passphrase prompt is typed on the layout the user actually chose.
+  cat > "$MOUNT/etc/vconsole.conf" <<EOF
+KEYMAP=$KEYMAP
 EOF
-  echo 'KEYMAP=us' > "$MOUNT/etc/vconsole.conf"
+
+  # X11 layout for whatever desktop gets installed later. A drop-in under
+  # xorg.conf.d is the only thing that works without an xorg.conf, and it is
+  # harmless on a console-only box (nothing reads it until X starts).
+  # 00-keyboard.conf sorts before every other drop-in, so a WM's own
+  # 10-*.conf can still override it.
+  mkdir -p "$MOUNT/etc/X11/xorg.conf.d"
+  cat > "$MOUNT/etc/X11/xorg.conf.d/00-keyboard.conf" <<EOF
+Section "InputClass"
+    Identifier "system-keyboard"
+    MatchIsKeyboard "on"
+    Driver "evdev"
+    Option "XkbLayout" "$XKB_LAYOUT"
+EOF
+  if [[ -n "$XKB_VARIANT" ]]; then
+    echo "    Option "XkbVariant" "$XKB_VARIANT"" >> "$MOUNT/etc/X11/xorg.conf.d/00-keyboard.conf"
+  fi
+  echo 'EndSection' >> "$MOUNT/etc/X11/xorg.conf.d/00-keyboard.conf"
+
   echo "$HOSTNAME" > "$MOUNT/etc/hostname"
 
   # /etc/hosts with localhost and hostname entries
@@ -1528,9 +2020,28 @@ configure_mkinitcpio() {
   #            appears and boot hangs.
   local modules="nvme nvme_core nvme_common vmd"
 
-  # Add NVIDIA modules to initramfs if NVIDIA GPU (for early KMS)
-  if [[ "$GPU" == "nvidia" ]]; then
+  # NVIDIA modules are deliberately NOT put in the initramfs.
+  #
+  # Symptom this fixes (reported on an MSI Creator 16 AI Studio A1VHG, Core
+  # Ultra + RTX 40-series, hybrid graphics): first boot after the installer
+  # hangs with the last message mentioning nvidia-drm. The 40-series dGPU is
+  # not the display GPU there -- the panel is driven by the Intel iGPU -- so
+  # there is nothing for nvidia_drm to usefully do at pre-udev time, and
+  # pulling nvidia/nvidia_modeset/nvidia_uvm/nvidia_drm into the initramfs
+  # makes the boot block on the dGPU before the root device is even up.
+  #
+  # Nothing else is needed to make the driver work later: nvidia_drm.modeset
+  # has been on by default since nvidia-utils 560.35.03, and nvidia-utils
+  # ships the modprobe.d drop-in that blacklists nouveau. So the driver still
+  # comes up on its own once the system is booted -- just after udev, where a
+  # failure costs you a log line instead of a dead boot.
+  #
+  # If early KMS is ever genuinely wanted, add the modules back by hand and
+  # rebuild with `mkinitcpio -P`; PURITY_NVIDIA_EARLY_KMS=1 in the installer
+  # environment does the same thing without editing this file.
+  if [[ "$GPU" == "nvidia" && "${PURITY_NVIDIA_EARLY_KMS:-0}" -eq 1 ]]; then
     modules="$modules nvidia nvidia_modeset nvidia_uvm nvidia_drm"
+    warn "PURITY_NVIDIA_EARLY_KMS=1: nvidia modules forced into the initramfs (this is what hangs some hybrid laptops)"
   fi
 
   # Hooks: base udev autodetect keyboard keymap modconf block encrypt filesystems fsck
@@ -1592,6 +2103,435 @@ EMPTY_PRE_POST_MIN_AGE="1800"
 EOF
 
   make_runit_timers
+}
+
+# Write one supervised runit service: run script + optional svlogd log service.
+#
+# Both halves are created together on purpose. A service dir without a log/
+# subdir makes runsv log "warning: <name>: unable to open supervise/ok" style
+# noise and gives you nowhere to read the daemon's output; a log dir without a
+# run script is worse -- runsv keeps restarting a broken pair.
+make_supervised_service() {
+  local name="$1" run_body="$2" log_dir="${3:-/var/log/$1}"
+  local dir="$MOUNT/etc/runit/sv/$name"
+
+  mkdir -p "$dir/log"
+  printf '%s\n' "$run_body" > "$dir/run"
+  chmod +x "$dir/run"
+
+  cat > "$dir/log/run" <<EOF
+#!/bin/sh
+exec 2>&1
+mkdir -p $log_dir
+exec svlogd -tt $log_dir
+EOF
+  chmod +x "$dir/log/run"
+}
+
+# Audio stack supervision (pipewire + pipewire-pulse + wireplumber + rtkit).
+#
+# Why this is not just `enable_service pipewire`:
+#   - Artix ships NO pipewire-runit/wireplumber-runit/rtkit-runit package
+#     (verified: `pacman -Si pipewire-runit` -> was not found), so there is no
+#     service dir to symlink. /usr/bin/artix-pipewire-launcher exists but it
+#     backgrounds all three daemons and exits, which is exactly what runit is
+#     not allowed to supervise -- runsv would see the service die instantly
+#     and restart it forever.
+#   - pipewire/wireplumber must run as the login user, not root: they need
+#     $XDG_RUNTIME_DIR, the user's D-Bus session and the user's ALSA/Pulse
+#     config. Services in runsvdir/default run as root with no session.
+#
+# So: three supervised services under /etc/runit/user/sv (the per-user
+# runsvdir that dbus-runit already uses via /etc/runit/user/sv/dbus), each
+# exec'ing the daemon in the foreground, plus one system-level service for
+# rtkit (a realtime-scheduling helper that is happy as root).
+#
+# The per-user runsvdir is started by userspawn-runit on login, which is what
+# sets XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS; enabling the user dbus
+# service here is what makes that dir exist at all.
+setup_audio_services() {
+  # Declined in ask_user: nothing was installed, so there is nothing to
+  # supervise. Returning 0 (not 1) keeps this a choice, not a failure.
+  if [[ "$INSTALL_AUDIO" -eq 0 ]]; then
+    info "skipping audio services (not installed)"
+    return 0
+  fi
+
+  info "configuring pipewire/wireplumber runit services"
+
+  local user_dir="$MOUNT/etc/runit/user/sv"
+  local home_dir="$MOUNT/home/${USERNAME:-damien}"
+  mkdir -p "$user_dir"
+
+  # create_user() runs after this, so the home dir does not exist yet; the
+  # log/run script mkdir -p's it at first start instead of failing here.
+
+  # pipewire core daemon.
+  make_supervised_service user-pipewire '#!/bin/sh
+exec 2>&1
+exec /usr/bin/pipewire'
+  # PulseAudio compatibility layer (what libpulse clients talk to).
+  make_supervised_service user-pipewire-pulse '#!/bin/sh
+exec 2>&1
+exec /usr/bin/pipewire-pulse'
+  # PipeWire session manager: without it pipewire starts but exposes no
+  # devices at all. Logs go to the user's home (a per-user service must not
+  # write into /var/log as root).
+  #
+  # Ordering: wireplumber is the session manager and needs the pipewire core
+  # socket, so it starts a few seconds later rather than racing it. runit
+  # would otherwise restart-loop it until the socket appears.
+  make_supervised_service user-wireplumber '#!/bin/sh
+exec 2>&1
+sleep 3
+exec /usr/bin/wireplumber' "$home_dir/.local/var/log/purity/wireplumber"
+
+  # Move the three services into the per-user tree. make_supervised_service
+  # always writes to the system tree (that is where every other purity service
+  # lives), so relocate instead of duplicating: two copies of the same run
+  # script would drift.
+  local s
+  for s in user-pipewire user-pipewire-pulse user-wireplumber; do
+    if [[ -d "$MOUNT/etc/runit/sv/$s" ]]; then
+      rm -rf "$user_dir/$s"
+      mv "$MOUNT/etc/runit/sv/$s" "$user_dir/$s"
+    else
+      warn "audio service $s was not created"
+    fi
+  done
+
+  # rtkit: system-wide realtime scheduling broker. It is D-Bus / systemd
+  # activated upstream and ships no runit dir, so it gets a supervised
+  # oneshot that execs the daemon in the foreground.
+  make_supervised_service rtkit '#!/bin/sh
+exec 2>&1
+exec /usr/lib/rtkit-daemon'
+
+  # Fail loudly if the daemons are missing: pipewire is installed with
+  # `|| true` above, and a silently audio-less box is hard to diagnose later.
+  local bin missing=0
+  for bin in /usr/bin/pipewire /usr/bin/pipewire-pulse /usr/bin/wireplumber; do
+    [[ -x "$MOUNT$bin" ]] || { warn "missing $bin — audio will not work"; missing=1; }
+  done
+  if (( missing )); then
+    FAILED+=("audio: pipewire/wireplumber binaries missing")
+  fi
+
+  # The per-user runsvdir only exists if something starts it on login.
+  # userspawn-runit is that something on Artix; turnstile provides the same
+  # init-userspawn interface, so accept either. Without one, the user dbus
+  # service (and therefore pipewire) never starts and the audio stack is dead
+  # with no error anywhere.
+  local have_spawn=0 p
+  for p in userspawn-runit turnstile-runit; do
+    if [[ -d "$MOUNT/var/lib/pacman/local" ]] && ls "$MOUNT"/var/lib/pacman/local/"$p"-* >/dev/null 2>&1; then
+      have_spawn=1
+    fi
+  done
+  if (( have_spawn == 0 )); then
+    warn "no userspawn-runit/turnstile-runit installed — the per-user runsvdir (and pipewire) will not start on login"
+    FAILED+=("audio: no per-user runit session provider (userspawn-runit)")
+  fi
+}
+
+# Configure Bluetooth (BlueZ) for a headless, console-only box.
+#
+# Scope: bluetoothd itself is already installed and enabled (bluez +
+# bluez-runit in install_official_packages, `enable_service bluetoothd` in
+# enable_services). What was missing is the configuration that makes it usable
+# without a GUI: a controller that comes up on its own at boot, and an
+# agent so pairing from a second device actually completes.
+#
+# Why an agent is needed at all: BlueZ will happily be discoverable and
+# pairable, but a device that asks for confirmation has nobody to answer.
+# bluetoothctl's default agent is registered only while the interactive
+# bluetoothctl process is alive, so a headless box pairs and then sits at
+# "waiting for confirmation" forever. A small supervised agent fixes that.
+configure_bluetooth() {
+  # Declined in ask_user: bluez was not installed, so there is nothing to
+  # configure and no agent to supervise.
+  if [[ "$INSTALL_BLUETOOTH" -eq 0 ]]; then
+    info "skipping bluetooth config (not installed)"
+    return 0
+  fi
+
+  info "configuring bluetooth"
+
+  # BlueZ ships everything commented out and its defaults are already sane, so
+  # only the handful of settings that matter for a headless laptop are written.
+  #
+  # NOT a drop-in under main.conf.d: bluez 5.88's bluetoothd reads exactly one
+  # file, /etc/bluetooth/main.conf (verified: no conf.d handling in the binary
+  # and no include directive in the shipped main.conf), so a drop-in would be
+  # silently ignored. main.conf is a package file, so it is rewritten in place
+  # with sed -- only the commented-out defaults are touched, which keeps the
+  # diff minimal and survives upgrades (pacman keeps the new .conf pacnew).
+  local bt_conf="$MOUNT/etc/bluetooth/main.conf"
+  if [[ -f "$bt_conf" ]]; then
+    # Bring the controller up when bluetoothd starts. Without this the adapter
+    # is found but stays powered off until something (a GUI, usually) unblocks
+    # it, and `bluetoothctl show` reports "Powered: no" on every boot.
+    sed -i -E 's|^#?[[:space:]]*AutoEnable[[:space:]]*=.*|AutoEnable=true|' "$bt_conf"
+
+    # Never make the box discoverable or pairable on its own: this is a laptop
+    # that will sit in public places, and a permanently discoverable host is an
+    # unsolicited-pairing and device-fingerprinting surface. Pairing is done on
+    # demand with `bluetoothctl` (or `bluetoothctl pair <mac>`), which works
+    # regardless of discoverability.
+    sed -i -E 's|^#?[[:space:]]*DiscoverableTimeout[[:space:]]*=.*|DiscoverableTimeout=0|' "$bt_conf"
+    sed -i -E 's|^#?[[:space:]]*PairableTimeout[[:space:]]*=.*|PairableTimeout=0|' "$bt_conf"
+
+    # Dual mode (BR/EDR + LE) is the default and what every laptop adapter and
+    # consumer peripheral expects; stated explicitly so a future default change
+    # cannot silently drop classic Bluetooth.
+    sed -i -E 's|^#?[[:space:]]*ControllerMode[[:space:]]*=.*|ControllerMode=dual|' "$bt_conf"
+
+    # Verify the settings actually landed. A sed that silently matched nothing
+    # (e.g. a future bluez renames a key) would leave the box undiscoverable
+    # forever with no error, which is exactly the kind of thing that is only
+    # noticed after a reboot.
+    local key
+    for key in AutoEnable DiscoverableTimeout PairableTimeout ControllerMode; do
+      if ! grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$bt_conf"; then
+        warn "bluetooth: $key not set in main.conf"
+        FAILED+=("bluetooth: $key missing from main.conf")
+      fi
+    done
+  else
+    warn "bluetooth: $bt_conf missing — bluetoothd not configured"
+    FAILED+=("bluetooth: main.conf missing")
+  fi
+
+  # Pairing agent for a console-only box.
+  #
+  # The agent must stay in the foreground for as long as the machine is up, so
+  # the service ends in `exec sleep infinity` (the standard runit trick for a
+  # daemon that is really a session). When bluetoothd restarts the agent dies
+  # with it and runit starts a fresh one.
+  #
+  # `agent on` (not `default-agent`) is deliberate: verified on bluez 5.88,
+  # `default-agent` only marks an agent as default and leaves it disabled, so
+  # nothing answers a confirmation request. `agent on` registers with the
+  # KeyboardDisplay capability and the following sleep keeps bluetoothctl
+  # alive holding that registration.
+  make_supervised_service bluetooth-agent '#!/bin/sh
+exec 2>&1
+
+# Nothing to pair with until a controller exists.
+btmgmt info >/dev/null 2>&1 || { echo "no bluetooth controller"; exit 1; }
+
+# `agent on` registers the agent and the pipe held open by sleep keeps
+# bluetoothctl alive holding that registration.
+{
+    printf "%s\n" "agent on"
+    sleep infinity
+} | exec bluetoothctl
+'
+
+  # Fail loudly if the stack is incomplete: bluez is installed with `|| true`
+  # above, and a box with no bluetooth is hard to diagnose after the fact.
+  local bin missing=0 b
+  for b in /usr/lib/bluetooth/bluetoothd /usr/bin/bluetoothctl /usr/bin/btmgmt; do
+    [[ -x "$MOUNT$b" ]] || { warn "missing $b — bluetooth will not work"; missing=1; }
+  done
+  if (( missing )); then
+    FAILED+=("bluetooth: bluez binaries missing")
+  fi
+}
+
+# Install the `newservice` helper into the target: a one-liner for making
+# runit services without hand-writing directories, run scripts and log dirs.
+#
+# Usage (on the installed box, as root):
+#   newservice mydaemon /usr/bin/mydaemon --flag
+#   newservice --user mydaemon /usr/bin/mydaemon      # per-user service
+#   newservice --oneshot mydaemon /usr/bin/setup-thing
+#   newservice --remove mydaemon
+#
+# It creates /etc/runit/sv/<name>/{run,log/run} with correct permissions,
+# enables (symlinks) or disables the service, and never overwrites an
+# existing service without --force. `sv` is used for status.
+install_newservice_helper() {
+  info "installing newservice helper"
+
+  cat > "$MOUNT/usr/local/bin/newservice" <<'EOF'
+#!/bin/sh
+# newservice -- make runit services braindead easy.
+#
+#   newservice <name> <command> [args...]
+#   newservice --user <name> <command> [args...]     per-user (runsvdir/user)
+#   newservice --oneshot <name> <command> [args...]  run once, then idle
+#   newservice --no-log <name> <command> [args...]   no svlogd log service
+#   newservice --force <name> ...                    overwrite existing
+#   newservice --remove <name>                       disable + delete
+#   newservice --list                                show all services
+#   newservice --at 13:00 <name> <cmd> [args...]     run once a day at HH:MM
+#   newservice --every 3600 <name> <cmd> [args...]   run every N seconds
+#
+# The run script execs the command in the foreground (runit requires this),
+# stdout/stderr go to svlogd under /var/log/<name> unless --no-log.
+#
+# --at / --every imply --oneshot: the command runs, then the service parks.
+set -eu
+
+SV_DIR=/etc/runit/sv
+RUNSV_DIR=/etc/runit/runsvdir/default
+USER_SV_DIR=/etc/runit/user/sv
+USER_RUNSV_DIR=/etc/runit/runsvdir/user
+
+die(){ echo "newservice: $*" >&2; exit 1; }
+
+mode=system; oneshot=0; log=1; force=0; name=""; cmd=""; at=""; every=""
+
+# --list / --remove / --help take no service name, so they are handled before
+# the option loop (which would reject them) and before the name check below.
+for a in "$@"; do
+    case "$a" in
+        --help|-h) sed -n '2,20p' "$0"; exit 0 ;;
+    esac
+done
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --user)    mode=user ;;
+        --oneshot) oneshot=1 ;;
+        --no-log)  log=0 ;;
+        --force)   force=1 ;;
+        --list)    mode=list ;;
+        --remove)  mode=remove ;;
+        --at)      shift; [ $# -ge 1 ] || die "--at needs HH:MM"; at="$1" ;;
+        --every)   shift; [ $# -ge 1 ] || die "--every needs seconds"; every="$1" ;;
+        --)        shift; break ;;
+        -*)        die "unknown option $1" ;;
+        *)         break ;;
+    esac
+    shift
+done
+
+# --at / --every are schedules, which are inherently run-once-then-idle.
+if [ -n "$at" ] || [ -n "$every" ]; then
+    oneshot=1
+    if [ -n "$at" ]; then
+        case "$at" in
+            [0-2][0-9]:[0-5][0-9]) : ;;
+            *) die "--at must be 24-hour HH:MM in range 00:00-23:59, e.g. 13:00" ;;
+        esac
+    fi
+    if [ -n "$every" ]; then
+        case "$every" in
+            ''|*[!0-9]*) die "--every must be a positive number of seconds" ;;
+        esac
+        [ "$every" -gt 0 ] 2>/dev/null || die "--every must be > 0"
+    fi
+fi
+
+case "$mode" in
+    list)
+        echo "system services ($RUNSV_DIR):"
+        ls -1 "$RUNSV_DIR" 2>/dev/null || echo "  (none)"
+        echo "per-user services ($USER_RUNSV_DIR):"
+        ls -1 "$USER_RUNSV_DIR" 2>/dev/null || echo "  (none)"
+        exit 0 ;;
+esac
+
+[ $# -ge 1 ] || die "no service name given (try --help)"
+name="$1"; shift
+[ -n "$name" ] || die "empty service name"
+case "$name" in
+    */*|\ *|.*) die "bad service name: $name" ;;
+esac
+
+if [ "$mode" = remove ]; then
+    [ -d "$SV_DIR/$name" ] || [ -d "$USER_SV_DIR/$name" ] || die "no such service: $name"
+    rm -f "$RUNSV_DIR/$name" "$USER_RUNSV_DIR/$name"
+    rm -rf "$SV_DIR/$name" "$USER_SV_DIR/$name"
+    echo "removed $name"
+    exit 0
+fi
+
+[ $# -ge 1 ] || die "no command given for $name"
+cmd="$1"; shift
+
+if [ "$mode" = user ]; then
+    sv_dir="$USER_SV_DIR/$name"; runsv_dir="$USER_RUNSV_DIR"
+else
+    sv_dir="$SV_DIR/$name"; runsv_dir="$RUNSV_DIR"
+fi
+
+if [ -e "$sv_dir" ] && [ "$force" -ne 1 ]; then
+    die "$sv_dir already exists (use --force to overwrite)"
+fi
+
+mkdir -p "$sv_dir"
+
+CMDLINE=$cmd
+for a in "$@"; do CMDLINE="$CMDLINE $a"; done
+
+# Schedule mode: emit CMDLINE as the payload, then the loop that runs it.
+emit_cmd(){ echo "run_payload(){ $CMDLINE || true; }"; }
+
+{
+    echo '#!/bin/sh'
+    echo 'exec 2>&1'
+    if [ -n "$at" ]; then
+        # Daily at HH:MM (24-hour). Sleeps until the next occurrence, runs,
+        # repeats. A machine that was off at that time fires on the next boot
+        # (the wait is recomputed from the current clock every iteration).
+        h=$(echo "$at" | cut -d: -f1); m=$(echo "$at" | cut -d: -f2)
+        h=$((10#$h)); m=$((10#$m))
+        echo "at_secs=$(( h * 3600 + m * 60 ))"
+        emit_cmd
+        cat <<'LOOP'
+prev=""
+while :; do
+    now_s=$(( 10#$(date +%H) * 3600 + 10#$(date +%M) * 60 ))
+    if [ "$now_s" -eq "$at_secs" ] && [ "$now_s" != "$prev" ]; then
+        run_payload || true
+    fi
+    prev="$now_s"
+    sleep 30
+done
+LOOP
+    elif [ -n "$every" ]; then
+        echo "every=$every"
+        emit_cmd
+        cat <<'LOOP'
+while :; do
+    sleep "$every"
+    run_payload || true
+done
+LOOP
+    elif [ "$oneshot" -eq 1 ]; then
+        # oneshot: run once, then park forever so runsv keeps the service up.
+        emit_cmd
+        echo 'exec sleep infinity'
+    else
+        echo "exec $CMDLINE"
+    fi
+} > "$sv_dir/run"
+chmod +x "$sv_dir/run"
+
+if [ "$log" -eq 1 ]; then
+    mkdir -p "$sv_dir/log"
+    cat > "$sv_dir/log/run" <<LOG
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/log/$name
+exec svlogd -tt /var/log/$name
+LOG
+    chmod +x "$sv_dir/log/run"
+fi
+
+mkdir -p "$runsv_dir"
+ln -sfn "$sv_dir" "$runsv_dir/$name"
+
+echo "created $name -> $runsv_dir/$name"
+# Best-effort status only: sv talks to the live runsvdir, which does not exist
+# while installing into a target root. Never fail the helper over it.
+if command -v sv >/dev/null 2>&1; then
+    sv status "$name" 2>/dev/null || true
+fi
+EOF
+  chmod +x "$MOUNT/usr/local/bin/newservice"
 }
 
 # Generic supervised timer loop, used by every purity-* runit service.
@@ -1954,6 +2894,93 @@ EOF
   fi
 }
 
+# Generate the device SSH key and authorize it for the primary user.
+#
+# Why this exists: install_ssh hardens sshd to keys-only (PasswordAuthentication
+# no, PermitRootLogin no, AllowGroups wheel). Per docs/ssh4noobs.md that means
+# a fresh box cannot be logged into at all until a key is in
+# ~/.ssh/authorized_keys -- and ssh-copy-id cannot help, because it authenticates
+# with the password that is now disabled. Generating the key here is what makes
+# the "physical access" escape hatch in that doc unnecessary.
+#
+# Permissions are the load-bearing part, and they are set explicitly rather than
+# inherited from the installer's UMASK 027:
+#   ~/.ssh            700   sshd refuses keys readable by group/other
+#   authorized_keys   600
+#   home              not group/world writable (UMASK 027 already gives 750)
+#   private key       600   (ssh-keygen does this itself)
+#
+# Runs AFTER create_user, because the home directory has to exist first.
+generate_ssh_key() {
+  if [[ "$INSTALL_SSH" -eq 0 ]]; then
+    return 0
+  fi
+
+  info "generating ssh key for $USERNAME"
+
+  local home="$MOUNT/home/$USERNAME"
+  if [[ ! -d "$home" ]]; then
+    warn "home $home missing — no ssh key generated"
+    FAILED+=("ssh: home directory missing, no key generated")
+    return 1
+  fi
+
+  local ssh_dir="$home/.ssh"
+  local key="$ssh_dir/id_ed25519"
+
+  # Never clobber an existing key: a re-run of the installer on an existing
+  # root would otherwise silently invalidate a key the user already trusts.
+  if [[ -e "$key" ]]; then
+    info "ssh key $key already exists, leaving it alone"
+  else
+    mkdir -p "$ssh_dir"
+    chmod 700 "$ssh_dir"
+    chown -R "$(id -u "$USERNAME"):$(id -g "$USERNAME")" "$ssh_dir" 2>/dev/null \
+      || chroot_raw chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
+
+    # -q keeps the output clean, -N takes the passphrase (empty allowed),
+    # </dev/null stops any interactive prompt from hanging the install.
+    if ! ssh-keygen -q -t ed25519 -f "$key" -N "$SSH_KEY_PASSPHRASE" \
+         -C "$USERNAME@$HOSTNAME" </dev/null; then
+      warn "ssh-keygen failed — no key generated"
+      FAILED+=("ssh: ssh-keygen failed")
+      return 1
+    fi
+    chmod 600 "$key"
+    chmod 644 "$key.pub"
+    SSH_KEY_CREATED=1
+  fi
+
+  # Authorize exactly this key. The public half is read from the .pub file so a
+  # passphrase-protected key still works (no need to unlock it here).
+  local auth="$ssh_dir/authorized_keys"
+  touch "$auth"
+  if ! grep -qxF "$(cat "$key.pub")" "$auth"; then
+    cat "$key.pub" >> "$auth"
+  fi
+  chmod 600 "$auth"
+  chown "$USERNAME:$USERNAME" "$auth" 2>/dev/null \
+    || chroot_raw chown "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh/authorized_keys"
+
+  # Verify, because a wrong permission here is the #1 cause of
+  # "Permission denied (publickey)" (docs/ssh4noobs.md, "Do not skip the chmod").
+  local mode
+  mode="$(stat -c '%a' "$ssh_dir")"
+  [[ "$mode" == "700" ]] || warn "~/.ssh is $mode, sshd wants 700"
+  mode="$(stat -c '%a' "$auth")"
+  [[ "$mode" == "600" ]] || warn "authorized_keys is $mode, sshd wants 600"
+  grep -qxF "$(cat "$key.pub")" "$auth" \
+    || { warn "authorized_keys does not contain the new key"; FAILED+=("ssh: key not authorized"); return 1; }
+
+  if [[ -n "$SSH_KEY_PASSPHRASE" ]]; then
+    info "ssh: key $key generated (passphrase-protected) and authorized"
+  else
+    warn "ssh: key $key generated with NO passphrase and authorized — anyone with the file has access"
+  fi
+  info "ssh: copy $key (private) off this machine now, it is the only way in"
+  return 0
+}
+
 # Install and optionally enable openssh
 install_ssh() {
   if [[ "$INSTALL_SSH" -eq 0 ]]; then
@@ -2014,11 +3041,16 @@ EOF
       || die "sshd configuration is invalid — refusing to ship a broken sshd"
 
     # LOCKOUT GUARD. With PasswordAuthentication no and PermitRootLogin no,
-    # SSH is unusable until the user has an authorized_keys entry. Say so
-    # loudly rather than leaving a box that silently refuses all logins.
-
-    warn "SSH is keys-only: add ~/.ssh/authorized_keys as $USERNAME before relying on ssh"
-    info "sshd hardened: root login off, keys only, wheel only"
+    # SSH is unusable until the user has an authorized_keys entry.
+    # generate_ssh_key (called after create_user) normally handles this; if it
+    # has not run yet, say so loudly rather than leaving a box that silently
+    # refuses all logins.
+    if [[ "$SSH_KEY_CREATED" -eq 1 ]]; then
+      info "sshd hardened: root login off, keys only, wheel only (device key authorized)"
+    else
+      warn "SSH is keys-only: add ~/.ssh/authorized_keys as $USERNAME before relying on ssh"
+      info "sshd hardened: root login off, keys only, wheel only"
+    fi
   else
     warn "sshd_config not found — sshd left at distro defaults"
   fi
@@ -2262,7 +3294,11 @@ enable_services() {
   enable_service elogind || true
   enable_service NetworkManager networkmanager || true
   enable_service iwd || true
-  enable_service bluetoothd bluetooth || true
+  if [[ "$INSTALL_BLUETOOTH" -eq 1 ]]; then
+    enable_service bluetoothd bluetooth || true
+  else
+    rm -f "$MOUNT/etc/runit/runsvdir/default/bluetoothd"
+  fi
   enable_service dnsmasq || true
   enable_service dnscrypt-proxy || true
   enable_service acpid || true
@@ -2276,6 +3312,23 @@ enable_services() {
   # laptop. runit supervises these directly and `sv status` proves it.
   enable_service purity-snapshot || warn "purity-snapshot service not enabled"
   enable_service purity-maintenance || warn "purity-maintenance service not enabled"
+
+  # Audio: rtkit is the only system-level piece (the daemons themselves are
+  # per-user services created by setup_audio_services).
+  if [[ "$INSTALL_AUDIO" -eq 1 ]]; then
+    enable_service rtkit || warn "rtkit service not enabled"
+  fi
+
+  # Docker (created by docker-runit).
+  if [[ "$INSTALL_DOCKER" -eq 1 ]]; then
+    enable_service docker || warn "docker service not enabled"
+  fi
+
+  # Bluetooth pairing agent (created by configure_bluetooth). bluetoothd
+  # itself comes from bluez-runit and is enabled above.
+  if [[ "$INSTALL_BLUETOOTH" -eq 1 ]]; then
+    enable_service bluetooth-agent || warn "bluetooth-agent service not enabled"
+  fi
 
   # No cron at all: cronie is not installed. Everything periodic is runit.
 }
@@ -2334,7 +3387,7 @@ configure_bootloader() {
   if [[ "${PURITY_DEBUG:-0}" -eq 1 ]]; then
     cmdline+=" debug break=pre-udev"
   fi
-  if [[ "$GPU" == "nvidia" ]]; then
+  if [[ "$GPU" == "nvidia" && "${PURITY_NVIDIA_EARLY_KMS:-0}" -eq 1 ]]; then
     cmdline+=" nvidia_drm.modeset=1"
   fi
 
@@ -2620,6 +3673,8 @@ main() {
   rank_mirrors
   detect_hardware
   ask_user
+
+  # Pick the disk first, then confirm the one actually named on screen.
   select_disk
   confirm_format
 
@@ -2644,9 +3699,12 @@ main() {
   configure_fonts
   configure_mkinitcpio
   configure_snapper
+  install_newservice_helper
   configure_network
   configure_hardening
   configure_ntp
+  setup_audio_services
+  configure_bluetooth
   enable_services
   install_ssh
   configure_firewall
@@ -2655,6 +3713,9 @@ main() {
   create_limine_hook
 
   create_user
+
+  # After create_user: the home directory has to exist before the key lands.
+  generate_ssh_key
 
   system_update
   configure_dns_final

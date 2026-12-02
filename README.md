@@ -26,24 +26,52 @@ The script is fully interactive. Prompts for:
 - **Swap size** in GiB (default: matches RAM)
 - **User + LUKS password** (typed twice, hidden)
 - **Timezone** (default: `America/Chicago`)
-- **dnsmasq whitelist** — enable/disable domain blocking (default: enabled)
+- **Locale** — `?` lists presets: 1) English + Chinese time/date (default), 2) English everything, 3) English + Spanish, then common single-language locales, and a fully custom path (LANG / LC_TIME / extra `LC_*`). Every chosen locale is generated and written to `/etc/locale.conf`
+- **Keyboard layout** — `?` lists the common ones (qwerty, intl, alt-intl, dvorak, mac, pl, de, fr); pick a number or type a keymap. Writes the console keymap (`/etc/vconsole.conf`, used at the LUKS prompt) and the X11 layout (`/etc/X11/xorg.conf.d/00-keyboard.conf`)
+- **openssh** — install and enable (default: yes); if yes, a passphrase for a fresh device key (empty = none)
+- **dnsmasq whitelist** — block everything that isn't on the list (default: no, because the list is ~224 domains and you will hit a 0.0.0.0 within four minutes)
+- **Audio stack** — pipewire + wireplumber (default: yes)
+- **Bluetooth** — bluez + pairing agent (default: yes)
+- **Docker** — engine + runit service (default: no)
 
-Before partitioning, it displays the target disk and requires typing `YES` to confirm.
+Then it shows the disks it found, you **pick the one to delete**, and only *after* that does it ask you to type `YES` for the exact device it just named. Blowing away the wrong disk now takes two deliberate steps instead of one confident keystroke.
 
 ## What It Installs
 
 | Component | Details |
 |-----------|---------|
-| **Kernel** | `linux-cachyos-bore-lto` (fallback: `linux-cachyos-bore`, `linux-cachyos`, `linux`) |
+| **Kernel** | `linux-cachyos-bore-lto` (tier-aware; falls back to `linux-cachyos-bore`, `linux-cachyos`, `linux` — the one you get is printed during detection, no more guessing) |
 | **Bootloader** | Limine (UEFI + BIOS) |
 | **Encryption** | LUKS2 (aes-xts-plain64, 512-bit key, argon2id PBKDF2, SHA-512) |
 | **Filesystem** | Btrfs (zstd:1, noatime, space_cache=v2) with subvolumes: `@`, `@home`, `@var`, `@cache`, `@log`, `@tmp`, `@swap`, `@snapshots` |
 | **Init** | runit |
 | **Display** | none — console only (add your own WM/DE) |
-| **DNS** | dnsmasq + dnscrypt-proxy (whitelist-based, geo-fenced to EU) |
+| **DNS** | dnsmasq + dnscrypt-proxy (optional whitelist, geo-fenced to EU) |
 | **NTP** | chrony over **NTS** (RFC 8915) — PTB (Germany) + Netnod, authenticated + encrypted, `minsources 2` |
-| **CLI apps** | eza, fastfetch, vim, nano, fish, mpd, ncmpcpp, starship, Bluez, xdg-utils |
+| **CLI apps** | eza, fastfetch, vim, nano, fish, mpd, ncmpcpp, starship, xdg-utils |
+| **Locale** | chosen at install time (presets or fully custom LANG/LC_TIME/LC_*); all needed locales are generated |
+| **Keymap** | chosen at install time; console + X11, so the LUKS prompt matches your keyboard |
+| **Audio** (optional) | PipeWire + pipewire-pulse + wireplumber + rtkit, supervised per-user by runit |
+| **Bluetooth** (optional) | bluez + a supervised pairing agent (`agent on`), controller auto-enabled, not discoverable |
+| **Docker** (optional) | `docker` + `docker-runit`, enabled at boot; off by default |
+| **newservice** | `/usr/local/bin/newservice` — one command to add a runit service (system or per-user, daemon/oneshot, `--at HH:MM` daily or `--every N` seconds, with svlogd logging) |
 | **AUR** | not installed automatically — `aura` is present so you can add them yourself |
+
+### runit services without the busywork
+
+Every service on the box is made with `newservice`:
+
+```bash
+newservice mydaemon /usr/bin/mydaemon --flag    # system service + svlogd log
+newservice --user mydaemon /usr/bin/mydaemon    # per-user service
+newservice --oneshot setup /usr/bin/setup-thing # run once, then park
+newservice --at 13:00 mailer /usr/bin/send-mail # every day at 13:00 (24h)
+newservice --every 3600 ticker /usr/bin/thing   # every hour
+newservice --list                               # what's running
+newservice --remove mydaemon                    # gone
+```
+
+No arcane `sv` incantations, no forgetting the `log/run` dir and wondering why there's no output.
 
 ## Project Structure
 
@@ -69,15 +97,22 @@ There are no vendored fonts or dotfiles. This is a clean-slate installer: it giv
 Application → 127.0.0.1:53 (dnsmasq) → 127.0.0.1:5354 (dnscrypt-proxy) → upstream
 ```
 
-- **Whitelist enabled** (default): dnsmasq allows ~224 domains; everything else returns `0.0.0.0`
-- **Whitelist disabled**: all queries forwarded to dnscrypt-proxy (no blocking)
+- **Whitelist enabled**: dnsmasq allows ~224 domains; everything else returns `0.0.0.0`
+- **Whitelist disabled** (default): all queries forwarded to dnscrypt-proxy (no blocking)
 - dnscrypt-proxy: anonymized relays, DNSSEC required, EU servers only (FR/DE/CH/NL/DK) (your isp is gonna have a hard time seeing what you goon to lmfao)
 - `/etc/resolv.conf` locked immutable to `127.0.0.1`/`::1` post-install
 
 ## Hardware Detection
 
-- **GPU**: Auto-detects NVIDIA/AMD/Intel → installs matching drivers (nvidia-dkms, mesa, vulkan)
+- **GPU**: Detects the vendor by PCI ID and classifies the generation, because "Intel" is not one thing:
+  - **NVIDIA** → Turing+ uses `nvidia-open`; pre-Turing (Pascal/Maxwell/Kepler/Volta) uses proprietary `580xx` (open cannot bind those, and a driver that can't bind is just a screensaver)
+  - **Intel Arc / Xe2** → `xe` kernel driver + `intel-media-driver`
+  - **Intel iGPU Broadwell+** → `i915` + `intel-media-driver`
+  - **Intel iGPU pre-Broadwell** → `i915` + `libva-intel-driver` (`intel-media-driver` does *not* cover these despite the extremely confident name)
+  - **AMD GCN/RDNA** → `amdgpu` + `vulkan-radeon`
+  - **AMD pre-GCN** → `radeon`, no Vulkan (Vulkan was a whole-asset generation away)
 - **CPU microcode**: AMD → `amd-ucode`, else `intel-ucode`
+- **Kernel**: printed during detection (`kernel: linux-cachyos-bore-lto (cpu tier: v4, tiered repo: yes)`) — tier-aware CachyOS bore, falls back to generic
 - **SSD/NVMe**: Enables btrfs `ssd` mount option
 - **UEFI/BIOS**: Detects firmware type, configures Limine accordingly
 
@@ -105,11 +140,18 @@ No cron is installed. Everything periodic is a runit service.
 ## SSH
 
 SSH is installed **keys-only**: password auth and root login are both disabled,
-and only `wheel` members may connect. This means **ssh does not work until you
-add a public key** — and `ssh-copy-id` cannot help, because it authenticates
-with the password that is now disabled.
+and only `wheel` members may connect. `ssh-copy-id` cannot help, because it
+authenticates with the password that is now disabled. That's the point.
 
-Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you.
+So when you say yes to openssh, the installer asks for a key passphrase and
+then generates `~/.ssh/id_ed25519` in your home directory and installs the
+public half into `~/.ssh/authorized_keys` with `700`/`600` permissions.
+**Copy that private key off the machine before you reboot** — it is the only
+way in, and "I'll do it later" is how people end up hugging a laptop in a
+coffee shop.
+
+Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you, or
+if you declined the key and need to recover.
 
 ## Requirements
 
@@ -123,6 +165,6 @@ Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you.
 After reboot:
 1. DNS locked to localhost (dnsmasq → dnscrypt-proxy)
 2. Fontconfig aliases are written (HarmonyOS Sans / JetBrains Mono Nerd Font) but **those fonts are not installed** — add them yourself if you install a WM
-3. Services via runit: NetworkManager, iwd, dnsmasq, dnscrypt-proxy, elogind, chrony, bluetoothd, acpid, purity-snapshot, purity-maintenance
+3. Services via runit: NetworkManager, iwd, dnsmasq, dnscrypt-proxy, elogind, chrony, acpid, purity-snapshot, purity-maintenance (plus bluetoothd/agent, rtkit and docker when you kept those)
 4. Snapper hourly timeline snapshots
 5. Boots straight to a tty (fish or bash) — no display manager, no X
