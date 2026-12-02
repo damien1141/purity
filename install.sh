@@ -3120,7 +3120,7 @@ timeout: 5
 default_entry: 1
 $wall_line
 
-/CachyOS Artix
+/Purity
     protocol: linux
     kernel_path: boot():/$kernel_file
     cmdline: $cmdline
