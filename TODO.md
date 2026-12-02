@@ -1,3 +1,6 @@
-- [x] Dynamic mirror whitelist added to post-install.sh too: regenerates /etc/dnsmasq.d/10-mirrors.conf from the mirrorlist (dnsmasq installed + running), dnsmasq --test, restart
-- [x] Verify: bash -n clean on install.sh + post-install.sh
-- [ ] VM test: post-install dnsmasq section creates 10-mirrors.conf; weekly maintenance keeps it fresh
+- [x] Moved post-install -> extra/purity-post-install.sh, newservice helper -> extra/newservice.sh
+- [x] install.sh ships both to /usr/local/bin (purity-post-install, newservice) + dnsmasq asset to /usr/share/purity/network
+- [x] run.sh parse-checks install.sh + both extra scripts
+- [x] README structure/after-install note updated
+- [x] Verify: bash -n clean on all four scripts
+- [ ] VM test: `sudo purity-post-install` and `sudo newservice` runnable from anywhere after install

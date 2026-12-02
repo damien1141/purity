@@ -180,6 +180,7 @@ EOF
     chmod 600 "$PRIMARY_HOME/.ssh/authorized_keys" "$PRIMARY_HOME/.ssh/id_ed25519"
     chmod 644 "$PRIMARY_HOME/.ssh/id_ed25519.pub"
     ln -sfn /etc/runit/sv/sshd /etc/runit/runsvdir/default/sshd 2>/dev/null || true
+    ufw limit ssh 2>/dev/null || true
     sv restart sshd 2>/dev/null || sv start sshd 2>/dev/null || true
     info "sshd hardened (keys only); key at $PRIMARY_HOME/.ssh/id_ed25519 -- copy it off this box"
   elif [[ "$do_it" -eq 2 ]]; then

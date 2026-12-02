@@ -27,7 +27,7 @@ The script is fully interactive. Prompts for:
 - **Timezone** (default: `America/Chicago`)
 - **Locale** — `?` lists presets: 1) English + Chinese time/date (default), 2) English everything, 3) English + Spanish, then common single-language locales, and a fully custom path (LANG / LC_TIME / extra `LC_*`). Every chosen locale is generated and written to `/etc/locale.conf`
 - **Keyboard layout** — `?` lists the common ones (qwerty, intl, alt-intl, dvorak, mac, pl, de, fr); pick a number or type a keymap. Writes the console keymap (`/etc/vconsole.conf`, used at the LUKS prompt) and the X11 layout (`/etc/X11/xorg.conf.d/00-keyboard.conf`)
-- **openssh** — install and enable (default: yes). The key and the hardening are **not** done here — see post-install below
+- **openssh** — not installed here; `purity-post-install` installs, hardens and adds a device key after first boot
 - **dnsmasq whitelist** — enable domain blocking (default: no)
 - **Audio stack** — pipewire + wireplumber (default: yes)
 - **Bluetooth** — bluez + pairing agent (default: yes)
@@ -77,19 +77,22 @@ No arcane `sv` incantations, no forgetting the `log/run` dir and wondering why t
 ```
 purity/
 ├── install.sh              # Main installer
-├── post-install.sh         # Idempotent change/remove for the optional bits + ssh hardening/key
 ├── run.sh                  # Parse-check wrapper, then execs install.sh
-├── docs/
-│   └── ssh4noobs.md        # post-install SSH guide (keys-only lockout recovery)
 ├── extra/
+│   ├── newservice.sh       # /usr/local/bin/newservice — add a runit service in one command
+│   ├── purity-post-install.sh # /usr/local/bin/purity-post-install — ssh + optional bits, idempotent
 │   ├── limine-assets/black.bmp
 │   ├── mirror-rank.sh      # Standalone mirrorlist ranker
 │   └── network/
 │       ├── dnsmasq.conf
 │       └── dnscrypt-proxy.toml
+├── docs/
+│   └── ssh4noobs.md        # post-install SSH guide (keys-only lockout recovery)
 ```
 
 There are no vendored fonts or dotfiles. This is a clean-slate installer: it gives you a working base and nothing else.
+
+After install, two helpers are on the box (in `/usr/local/bin`, so `sudo <name>` works from anywhere): `purity-post-install` (ssh + the optional bits, idempotent) and `newservice` (add a runit service in one command).
 
 ## DNS Pipeline
 
