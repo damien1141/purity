@@ -81,6 +81,8 @@ purity/
 ├── extra/
 │   ├── newservice.sh       # /usr/local/bin/newservice — add a runit service in one command
 │   ├── purity-post-install.sh # /usr/local/bin/purity-post-install — ssh + optional bits, idempotent
+│   ├── purity-snapshot     # /usr/local/bin/purity-snapshot — hourly snapper timeline
+│   ├── purity-maintenance  # /usr/local/bin/purity-maintenance — daily/weekly housekeeping
 │   ├── limine-assets/black.bmp
 │   ├── mirror-rank.sh      # Standalone mirrorlist ranker
 │   └── network/

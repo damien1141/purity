@@ -1,3 +1,5 @@
-- [x] Fixed: make_runit_timer_helper was deleted with the newservice extraction; restored it (writes /usr/local/bin/runit-timer)
-- [x] Verify: bash -n clean, helper defined before make_runit_timers uses it
-- [ ] VM test: full install end-to-end
+- [x] Maintenance scripts moved to extra/purity-snapshot + extra/purity-maintenance (with __SSD__ placeholder)
+- [x] install.sh: install_helper() installs them from extra/ into /usr/local/bin (SSD flag substituted); make_runit_timers just calls it
+- [x] README structure updated
+- [x] Verify: bash -n clean on all scripts
+- [ ] VM test: timers run from /usr/local/bin after install

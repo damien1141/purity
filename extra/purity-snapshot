@@ -1,0 +1,4 @@
+#!/bin/sh
+# Hourly timeline snapshot, then prune per the snapper timeline limits.
+/usr/bin/snapper -c root create --description timeline --cleanup-algorithm timeline >/dev/null 2>&1 || true
+/usr/bin/snapper -c root cleanup timeline >/dev/null 2>&1 || true
