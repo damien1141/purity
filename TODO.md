@@ -1,4 +1,5 @@
-- [x] Check working commit (e10675f): efibootmgr ran chroot_raw with loader \EFI\limine\limine.efi — that is the version that booted
-- [x] Reverted my efibootmgr changes back to that form (host-run, /EFI/limine loader, no efivars die); only comments added
-- [x] Verify: bash -n clean, diff vs e10675f is comments only
-- [ ] VM test: UEFI boot reaches Limine
+- [x] SSH keygen: instrument the chroot ssh-keygen call — capture rc + stderr, warn with the exact command and ssh-keygen's message, record FAILED with rc
+- [x] Empty passphrase passed as explicit -N "" (quoted, so it is always one empty arg)
+- [x] Verify: bash -n clean, block simulated standalone (rc=0, key created, empty out)
+- [ ] Re-run installer: if it still refuses, the warn line now shows ssh-keygen's own message + rc
+- [ ] VM test: full install end-to-end

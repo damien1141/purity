@@ -3004,15 +3004,27 @@ generate_ssh_key() {
     chmod 700 "$ssh_dir"
     chroot_raw chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
 
-    # -q keeps the output clean, -N takes the passphrase (empty allowed),
-    # </dev/null stops any interactive prompt from hanging the install.
+    # -q keeps the output clean; -N supplies the passphrase (empty allowed)
+    # so ssh-keygen never prompts. stdin is /dev/null as a belt-and-braces
+    # guard: if ssh-keygen ever does prompt, it sees EOF and fails instead of
+    # hanging the install.
     # Generate inside the chroot: openssh is installed in the target by
     # install_ssh (which runs before this), and a host-side ssh-keygen would
     # leave the private key root-owned and unreadable to its owner.
-    if ! chroot_raw ssh-keygen -q -t ed25519 -f "/home/$USERNAME/.ssh/id_ed25519" \
-         -N "$SSH_KEY_PASSPHRASE" -C "$USERNAME@$HOSTNAME" </dev/null; then
-      warn "ssh-keygen failed — no key generated"
-      FAILED+=("ssh: ssh-keygen failed")
+    # The empty-passphrase case is passed as an explicit empty -N argument.
+    # ("$SSH_KEY_PASSPHRASE" with an empty value still expands to one empty
+    # word inside double quotes, so ssh-keygen receives -N and "" as two
+    # args -- never a missing option.)
+    local _kg_out _kg_rc
+    _kg_out="$(chroot_raw ssh-keygen -q -t ed25519 \
+      -f "/home/$USERNAME/.ssh/id_ed25519" \
+      -N "$SSH_KEY_PASSPHRASE" -C "$USERNAME@$HOSTNAME" </dev/null 2>&1)"
+    _kg_rc=$?
+    if (( _kg_rc != 0 )); then
+      warn "ssh-keygen failed (rc=$_kg_rc) — no key generated"
+      warn "command: ssh-keygen -q -t ed25519 -f /home/$USERNAME/.ssh/id_ed25519 -N <passphrase> -C $USERNAME@$HOSTNAME"
+      [[ -n "$_kg_out" ]] && warn "ssh-keygen said: $_kg_out"
+      FAILED+=("ssh: ssh-keygen failed (rc=$_kg_rc)")
       return 1
     fi
     chmod 600 "$key"
