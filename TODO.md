@@ -1,6 +1,3 @@
-- [x] Moved post-install -> extra/purity-post-install.sh, newservice helper -> extra/newservice.sh
-- [x] install.sh ships both to /usr/local/bin (purity-post-install, newservice) + dnsmasq asset to /usr/share/purity/network
-- [x] run.sh parse-checks install.sh + both extra scripts
-- [x] README structure/after-install note updated
-- [x] Verify: bash -n clean on all four scripts
-- [ ] VM test: `sudo purity-post-install` and `sudo newservice` runnable from anywhere after install
+- [x] Fixed: make_runit_timer_helper was deleted with the newservice extraction; restored it (writes /usr/local/bin/runit-timer)
+- [x] Verify: bash -n clean, helper defined before make_runit_timers uses it
+- [ ] VM test: full install end-to-end

@@ -2372,6 +2372,29 @@ btmgmt info >/dev/null 2>&1 || { echo "no bluetooth controller"; exit 1; }
 }
 
 
+# Generic supervised timer loop, used by every purity-* runit service.
+#
+#   runit-timer <interval-seconds> <initial-delay-seconds> <command...>
+#
+# Work runs sequentially AFTER each sleep, so a slow job can never pile up
+# copies of itself (which a cron-style fixed schedule can). The initial delay
+# keeps boot from being burdened by maintenance work.
+make_runit_timer_helper() {
+  cat > "$MOUNT/usr/local/bin/runit-timer" <<'EOF'
+#!/bin/sh
+# runit-timer <interval-seconds> <initial-delay-seconds> <command...>
+set -eu
+interval="$1"; shift
+delay="$1"; shift
+sleep "$delay"
+while :; do
+    "$@" || true
+    sleep "$interval"
+done
+EOF
+  chmod +x "$MOUNT/usr/local/bin/runit-timer"
+}
+
 # Write one runit service directory with a run script that calls runit-timer.
 make_runit_service() {
   local name="$1" interval="$2" delay="$3"; shift 3
