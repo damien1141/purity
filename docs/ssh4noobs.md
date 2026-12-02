@@ -3,18 +3,25 @@
 A guide to getting SSH working on purity **after** install, without locking
 yourself out.
 
-purity installs OpenSSH already locked down. The defaults are safe, which means
-**only keys can log in.** If you let the installer create the device key (the
-default), you already have one and you can skip to "The key the installer made".
-If you said no, or the key step failed, read "You already have a problem".
+purity installs OpenSSH and enables it, but the keys-only hardening and the
+device key are applied by `purity-post-install` after first boot — a bad sshd
+drop-in in the installer would make the box unbootable. Run it once:
+
+```bash
+sudo purity-post-install
+```
+
+It writes the keys-only drop-in, generates `~/.ssh/id_ed25519` as your user,
+installs the public half into `~/.ssh/authorized_keys` (700/600), validates
+with `sshd -t`, and restarts sshd. **Copy the private key off the machine.**
+Until then, **SSH does not work** — only keys can log in, and there is no key
+yet. Read the "You already have a problem" section first.
 
 ---
 
-## The key the installer made
+## The key post-install made
 
-When you answer **yes** to *install and enable openssh?*, the installer asks for
-a passphrase (empty = none, typed twice) and then, after creating your user,
-generates:
+`sudo purity-post-install` asks for a passphrase (empty = none) and generates:
 
 ```
 ~/.ssh/id_ed25519        private key   (600)
@@ -26,7 +33,7 @@ generates:
 are group/world readable, and wrong permissions are the single most common
 cause of `Permission denied (publickey)`.
 
-**Do this before you reboot:** copy the private key somewhere else (another
+**Do this now:** copy the private key somewhere else (another
 machine, a USB stick, your password manager).
 
 ```bash

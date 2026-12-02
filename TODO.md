@@ -1,5 +1,3 @@
-- [x] SSH keygen: instrument the chroot ssh-keygen call — capture rc + stderr, warn with the exact command and ssh-keygen's message, record FAILED with rc
-- [x] Empty passphrase passed as explicit -N "" (quoted, so it is always one empty arg)
-- [x] Verify: bash -n clean, block simulated standalone (rc=0, key created, empty out)
-- [ ] Re-run installer: if it still refuses, the warn line now shows ssh-keygen's own message + rc
-- [ ] VM test: full install end-to-end
+- [x] Dynamic mirror whitelist added to post-install.sh too: regenerates /etc/dnsmasq.d/10-mirrors.conf from the mirrorlist (dnsmasq installed + running), dnsmasq --test, restart
+- [x] Verify: bash -n clean on install.sh + post-install.sh
+- [ ] VM test: post-install dnsmasq section creates 10-mirrors.conf; weekly maintenance keeps it fresh

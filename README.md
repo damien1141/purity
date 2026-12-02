@@ -22,14 +22,13 @@ chmod +x run.sh
 
 The script is fully interactive. Prompts for:
 - **Username** (default: `damien`)
-- **Hostname** (default: `artix`)
 - **Swap size** in GiB (default: matches RAM)
 - **User + LUKS password** (typed twice, hidden)
 - **Timezone** (default: `America/Chicago`)
 - **Locale** — `?` lists presets: 1) English + Chinese time/date (default), 2) English everything, 3) English + Spanish, then common single-language locales, and a fully custom path (LANG / LC_TIME / extra `LC_*`). Every chosen locale is generated and written to `/etc/locale.conf`
 - **Keyboard layout** — `?` lists the common ones (qwerty, intl, alt-intl, dvorak, mac, pl, de, fr); pick a number or type a keymap. Writes the console keymap (`/etc/vconsole.conf`, used at the LUKS prompt) and the X11 layout (`/etc/X11/xorg.conf.d/00-keyboard.conf`)
-- **openssh** — install and enable (default: yes); if yes, a passphrase for a fresh device key (empty = none)
-- **dnsmasq whitelist** — block everything that isn't on the list (default: no, because the list is ~224 domains and you will hit a 0.0.0.0 within four minutes)
+- **openssh** — install and enable (default: yes). The key and the hardening are **not** done here — see post-install below
+- **dnsmasq whitelist** — enable domain blocking (default: no)
 - **Audio stack** — pipewire + wireplumber (default: yes)
 - **Bluetooth** — bluez + pairing agent (default: yes)
 - **Docker** — engine + runit service (default: no)
@@ -78,6 +77,7 @@ No arcane `sv` incantations, no forgetting the `log/run` dir and wondering why t
 ```
 purity/
 ├── install.sh              # Main installer
+├── post-install.sh         # Idempotent change/remove for the optional bits + ssh hardening/key
 ├── run.sh                  # Parse-check wrapper, then execs install.sh
 ├── docs/
 │   └── ssh4noobs.md        # post-install SSH guide (keys-only lockout recovery)
@@ -128,7 +128,7 @@ was dropped entirely.) runit supervises these directly and
 |---------|----------|-----|
 | `purity-snapshot` | hourly | `snapper create` + `snapper cleanup timeline` |
 | `purity-maintenance` | daily tick | `paccache -rk1`, prune `~/.cache` (preserves mpd/librewolf) |
-| `purity-maintenance` | Sundays only | `btrfs balance -dusage=25` + `fstrim -av` (SSD) |
+| `purity-maintenance` | Sundays only | mirror rerank (`rankmirrors -w -n 12` + `pacman -Sy`), regenerate the dnsmasq mirror whitelist from the new mirrorlist (only if dnsmasq is installed and running), `btrfs balance -dusage=25` + `fstrim -av` (SSD) |
 
 The daily tick checks the weekday itself rather than sleeping a full week, so
 a machine that is powered off on Sunday still does its weekly work on the next
@@ -139,19 +139,19 @@ No cron is installed. Everything periodic is a runit service.
 
 ## SSH
 
-SSH is installed **keys-only**: password auth and root login are both disabled,
-and only `wheel` members may connect. `ssh-copy-id` cannot help, because it
-authenticates with the password that is now disabled. That's the point.
+SSH is installed **keys-only** — but the hardening and the device key are applied by `purity-post-install` after first boot, not by the installer. That split is deliberate: a bad sshd drop-in in the installer would make the box unbootable, while on a running system a mistake costs you one `sshd -t`.
 
-So when you say yes to openssh, the installer asks for a key passphrase and
-then generates `~/.ssh/id_ed25519` in your home directory and installs the
-public half into `~/.ssh/authorized_keys` with `700`/`600` permissions.
-**Copy that private key off the machine before you reboot** — it is the only
-way in, and "I'll do it later" is how people end up hugging a laptop in a
-coffee shop.
+After reboot:
 
-Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you, or
-if you declined the key and need to recover.
+```bash
+sudo purity-post-install
+```
+
+It asks for a key passphrase and generates `~/.ssh/id_ed25519` **as your user**, installs the public half into `~/.ssh/authorized_keys` with `700`/`600`, writes the keys-only drop-in, validates with `sshd -t`, and restarts sshd. **Copy the private key off the machine** — it is the only way in.
+
+The same script changes or removes hostname, timezone, locale, keymap, the dnsmasq whitelist, audio, bluetooth and docker. It is idempotent: re-running with the same answers is a no-op.
+
+Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you.
 
 ## Requirements
 
@@ -168,3 +168,4 @@ After reboot:
 3. Services via runit: NetworkManager, iwd, dnsmasq, dnscrypt-proxy, elogind, chrony, acpid, purity-snapshot, purity-maintenance (plus bluetoothd/agent, rtkit and docker when you kept those)
 4. Snapper hourly timeline snapshots
 5. Boots straight to a tty (fish or bash) — no display manager, no X
+6. `sudo purity-post-install` — harden ssh, add a device key, change/remove the optional bits
