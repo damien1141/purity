@@ -1,4 +1,19 @@
-- [x] Bug pass over new code: ask_locale/ask_keymap stdin handling (no pipe => no subshell; </dev/null => read keeps default), IFS= read for empty lines, `[[ ]] &&` last-command under set -e, empty MICROCODE guard, unknown-locale fallback no longer loops
-- [x] README updated (locale + keymap rows, what they write)
-- [x] Verify: bash -n clean, full ask_user simulation (locale/keymap/ssh/dns/audio/bt/docker all parsed from one stdin), locale.gen/locale.conf generation sim
-- [ ] VM test: full install end-to-end
+- [x] P1 CRITICAL: Limine entry keys not indented -> already correct in tree (verified, no change needed)
+- [x] P2 CRITICAL: hybrid GPU installs NVIDIA stack alongside Intel/AMD primary (NVIDIA_PRESENT + install_nvidia_stack + early-KMS gates)
+- [x] P3: locale/keymap prompts use < /dev/tty (interactive), no pipe
+- [x] P4: locale list joined with spaces; read-back with IFS=' ' read -a; extras split the same way
+- [x] P5: ssh-keygen runs in chroot; keys + authorized_keys chowned to the user
+- [x] P6: sshd Include fallback prepends (sed 1i) instead of appending
+- [x] P7: X11 drop-in drops Driver "evdev"; XkbVariant printf-quoted
+- [x] P8: user-pipewire / user-pipewire-pulse log to ~/.local/var/log/purity/*
+- [x] P9: /var/tmp existing fstab line gets nosuid (awk rewrite), append only if absent
+- [x] P10: dnscrypt-proxy listens on 127.0.0.1:5354 AND [::1]:5354 (sed + fallback)
+- [x] P11: Bluetooth Discoverable/PairableTimeout=180 (0 = never expire)
+- [x] P12: left as-is (bios_grub index 1) pending live-ISO VERIFY; UEFI unaffected
+- [x] P13: swapfile mkswapfile on a clean path, dd fallback rebuilds the file
+- [x] P14: Broadwell no longer in legacy regex (HD 5300+ modern)
+- [x] P15: typed locale normalised to .UTF-8
+- [x] P16: disk menu shows [TRAN MODEL]
+- [x] Notes: mac-us -> us+mac, timer log/ dirs, limine hook triggers on usr/share/limine, nts source count, randomize_va_space comment
+- [x] Verify: bash -n clean (shellcheck unavailable), every patch anchor confirmed present
+- [ ] VM test: PURITY_DEBUG=1 install; check limine.conf indent, locale.gen, key ownership, hybrid nvidia

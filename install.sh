@@ -63,6 +63,7 @@ INTEL_ARC=0             # Flag: Intel Arc / Xe2 discrete GPU (needs xe, not i915
 INTEL_LEGACY=0          # Flag: pre-Broadwell Intel iGPU (needs libva-intel-driver)
 AMD_LEGACY=0            # Flag: pre-GCN AMD GPU (radeon, not amdgpu)
 NVIDIA_LEGACY=0         # Flag: pre-Turing card. nvidia-open does not support these.
+NVIDIA_PRESENT=0        # Flag: an NVIDIA display device exists (hybrid laptops included)
 NVIDIA_MODULE=""        # Chosen prebuilt nvidia kernel module (empty = dkms)
 NVIDIA_UTILS=""         # Matching userspace pkg: nvidia-utils or nvidia-580xx-utils
 MICROCODE="intel-ucode" # CPU microcode package (intel-ucode or amd-ucode)
@@ -344,6 +345,9 @@ detect_gpu_class() {
   local dpy
   dpy="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d controller|display controller' || true)"
   [[ -n "$dpy" ]] || { GPU_DETAIL="unknown (no display device seen)"; return 0; }
+  if printf '%s\n' "$dpy" | grep -Eqi '\[10de:[0-9a-f]{4}\]|\bnvidia\b'; then
+    NVIDIA_PRESENT=1
+  fi
 
   # --- Intel -----------------------------------------------------------
   # ID first, like AMD/NVIDIA below: [8086:xxxx] is definitive even when the
@@ -356,12 +360,13 @@ detect_gpu_class() {
       INTEL_ARC=1
       GPU_DETAIL="Intel Arc (Xe/Hybrid discrete) — xe driver"
     else
-      # Pre-Broadwell: Iron Lake, Sandy Bridge, Ivy Bridge, Haswell, Broadwell.
+      # Pre-Broadwell: Iron Lake, Sandy Bridge, Ivy Bridge, Haswell (HD 5000/
+      # 5100/5200 are Haswell; 5300/5500/6xxx are Broadwell and modern).
       # Matched on the marketing name in pci.ids, which is what lspci prints;
       # the PCI ID route was dropped because an old pci.ids in the live ISO
       # prints numeric IDs for these and the name list still covers them.
       if printf '%s\n' "$dpy" | grep -Eiq \
-        '\bIron Lake\b|\bSandy Bridge\b|\bIvy Bridge\b|\bHaswell\b|\bBroadwell\b|\bHD Graphics([[:space:]]*[2-5][0-9]{3})?\b|\bUMA Graphics\b'; then
+        '\bIron Lake\b|\bSandy Bridge\b|\bIvy Bridge\b|\bHaswell\b|\bHD Graphics([[:space:]]*([2-4][0-9]{3}|5[0-2]00))?\b|\bUMA Graphics\b'; then
         INTEL_LEGACY=1
         GPU_DETAIL="Intel iGPU (pre-Broadwell) — i915 + libva-intel-driver"
       else
@@ -635,7 +640,9 @@ ask_locale() {
 
     # typed locale name
     if [[ "$input" =~ ^[a-z]{2,3}_[A-Z]{2}(\.UTF-8)?$ ]]; then
-      LOCALE_LANG="$input"
+      # normalise: locale-gen only knows the .UTF-8 form, and appending
+      # "en_US UTF-8" (what the missing-suffix case used to do) is rejected
+      LOCALE_LANG="${input%.UTF-8}.UTF-8"
       LOCALE_TIME=""
       LOCALE_EXTRA=""
       LOCALE_LOCALES=("$LOCALE_LANG")
@@ -674,7 +681,9 @@ ask_locale_custom() {
   LOCALE_EXTRA="$input"
   if [[ -n "$LOCALE_EXTRA" ]]; then
     local pair loc
-    for pair in $LOCALE_EXTRA; do
+    local -a _pairs
+    IFS=' ' read -r -a _pairs <<< "$LOCALE_EXTRA"
+    for pair in "${_pairs[@]}"; do
       loc="${pair#*=}"
       [[ -n "$loc" ]] && LOCALE_LOCALES+=("$loc")
     done
@@ -693,7 +702,7 @@ locale_emit() {
     printf '%s\n' "$LOCALE_LANG"
     printf '%s\n' "$LOCALE_TIME"
     printf '%s\n' "$LOCALE_EXTRA"
-    printf '%s\n' "${LOCALE_LOCALES[*]}"
+    printf '%s\n' "$(IFS=' '; printf '%s' "${LOCALE_LOCALES[*]}")"
   } > "$out"
 }
 
@@ -720,7 +729,7 @@ ask_keymap() {
     "us|QWERTY international, AltGr layer (right Alt = level 3)|alt-intl"
     "dvorak|Dvorak|"
     "dvorak|Dvorak international (dead keys)|intl"
-    "mac-us|Macintosh US|mac"
+    "us|Macintosh US (xkb: mac)|mac"
     "pl|Polish (QWERTY, Latin)|"
     "de|German (QWERTZ)|"
     "fr|French (AZERTY)|"
@@ -829,28 +838,28 @@ ask_user() {
   # Locale: presets + custom (sets LANG/LC_TIME/LC_*). ask_locale runs in a
   # command substitution (so its own stdout cannot pollute the prompt stream),
   # so the result is handed back through a temp file that is read here.
-  # ask_locale writes the four values to $PURITY_LOCALE_OUT. It is called
-  # WITHOUT a pipe (piping would run it in a subshell, and its `read` would
-  # eat the ssh/dns/audio answers that follow in this function's stdin) and
-  # with its own stdin on /dev/null: `read` fails on EOF, and ask_locale keeps
-  # the default preset instead of consuming the next answer.
+  # ask_locale writes the four values to $PURITY_LOCALE_OUT. It must NOT be
+  # called through a pipe (that runs it in a subshell, and its `read` would
+  # eat the ssh/dns/audio answers that follow in this function's stdin), and
+  # its stdin is /dev/tty so the menu is actually interactive no matter where
+  # ask_user's own stdin points.
   local _lf="$WORKDIR/locale.$$"
   : > "$_lf"
-  PURITY_LOCALE_OUT="$_lf" ask_locale < /dev/null
+  PURITY_LOCALE_OUT="$_lf" ask_locale < /dev/tty
   {
     IFS= read -r LOCALE_LANG
     IFS= read -r LOCALE_TIME
     IFS= read -r LOCALE_EXTRA
     IFS= read -r _loc_line
-    LOCALE_LOCALES=($_loc_line)
+    IFS=' ' read -r -a LOCALE_LOCALES <<< "$_loc_line"
   } < "$_lf"
   rm -f "$_lf"
 
   # Keyboard layout: ? lists the common ones, anything else is used verbatim.
-  # Same command-substitution + temp-file handback as the locale above.
+  # Same no-pipe + /dev/tty + temp-file handback as the locale above.
   local _kf="$WORKDIR/keymap.$$"
   : > "$_kf"
-  PURITY_KEYMAP_OUT="$_kf" ask_keymap < /dev/null
+  PURITY_KEYMAP_OUT="$_kf" ask_keymap < /dev/tty
   { IFS= read -r KEYMAP; IFS= read -r XKB_LAYOUT; IFS= read -r XKB_VARIANT; } < "$_kf"
   rm -f "$_kf"
 
@@ -903,7 +912,9 @@ select_disk() {
   info "selecting disk"
   local disks=()
   # List block devices that are disks (not partitions), show name and size
-  mapfile -t disks < <(lsblk -dpno NAME,SIZE,TYPE | awk '$3=="disk" {print $1" "$2}')
+  # Show transport + model too: the live USB and the target disk otherwise
+  # look identical in the list, and picking the wrong one is unrecoverable.
+  mapfile -t disks < <(lsblk -dpno NAME,SIZE,TYPE,TRAN,MODEL | awk '$3=="disk" {print $1" "$2" ["$4" "$5"]"}')
   ((${#disks[@]})) || die "no disks found"
 
   PS3="select disk to destroy: "
@@ -1158,13 +1169,17 @@ setup_swapfile() {
   info "creating ${SWAP_SIZE_GIB}G swapfile"
   # Disable COW on swap directory and file
   chattr +C "$MOUNT/swap" || true
-  truncate -s 0 "$f"
-  chattr +C "$f"
 
   # NEVER fallocate on btrfs: it leaves prealloc/unwritten extents and swapon
   # dies with EINVAL at first boot. btrfs mkswapfile writes real extents and
   # sets nocow itself; dd is the portable fallback.
+  # mkswapfile must be handed a NON-existent path (it creates the file), so
+  # the old "truncate first" form always fell through to dd. Try mkswapfile
+  # on a clean path first, and only build the file by hand if it fails.
+  rm -f "$f"
   if ! btrfs filesystem mkswapfile -s "${SWAP_SIZE_GIB}G" "$f" 2>/dev/null; then
+    truncate -s 0 "$f"
+    chattr +C "$f"
     dd if=/dev/zero of="$f" bs=1M count=$((SWAP_SIZE_GIB * 1024)) status=progress || die "swapfile write failed"
   fi
 
@@ -1657,6 +1672,96 @@ install_first_found() {
   return 1
 }
 
+# Install the NVIDIA kernel module + userspace for the detected card.
+#
+# Split out of install_official_packages so it can also run on a hybrid box
+# where the NVIDIA dGPU is present but the *primary* GPU is Intel/AMD: there
+# GPU is "intel"/"amd", so the nvidia) case never fires and the dGPU would
+# otherwise get no driver at all.
+#
+# Two paths, because the driver split is real:
+#   Turing/Ampere/Ada+  -> nvidia-open modules (open kernel + userspace)
+#   Pascal/Maxwell/Kepler/Volta -> proprietary 580xx (open CANNOT bind)
+#
+# Verified from the CachyOS DBs (%DEPENDS% of the prebuilt modules):
+#   linux-cachyos-bore-lto-nvidia-open   -> nvidia-utils
+#   linux-cachyos-bore-lto-nvidia-580xx  -> nvidia-580xx-utils
+# So the userspace package MUST match the module. Installing nvidia-utils
+# alongside a 580xx module leaves the module unloadable.
+#
+# nvidia-580xx-utils exists in the CachyOS *generic* repo only (Artix also
+# carries it); the v3/v4/znver4 repos ship the 580xx kernel modules but not
+# that userspace package, so mixing tiers can miss it.
+install_nvidia_stack() {
+  # Two separate install paths, because the driver split is real:
+  #
+  #   Turing/Ampere/Ada+  -> nvidia-open modules (open kernel + userspace)
+  #   Pascal/Maxwell/Kepler/Volta -> proprietary 580xx (open CANNOT bind)
+  #
+  # Verified from the CachyOS DBs (%DEPENDS% of the prebuilt modules):
+  #   linux-cachyos-bore-lto-nvidia-open   -> nvidia-utils=620.73.04
+  #   linux-cachyos-bore-lto-nvidia-580xx  -> nvidia-580xx-utils=580.196.07
+  # So the userspace package MUST match the module. Installing
+  # nvidia-utils alongside a 580xx module leaves the module unloadable.
+  #
+  # nvidia-580xx-utils exists in the CachyOS *generic* repo only (Artix
+  # also carries it); the v3/v4/znver4 repos ship the 580xx kernel modules
+  # but not that userspace package, so mixing tiers can miss it.
+  if [[ "$NVIDIA_LEGACY" -eq 1 ]]; then
+    NVIDIA_UTILS="nvidia-580xx-utils"
+    if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
+      # "${kernel_pkg}-nvidia-580xx" -- NOT "${nv_kernel_pkg}580xx".
+      # The prebuilt module names insert "-nvidia-" before the variant:
+      #   linux-cachyos-bore-lto + -nvidia-580xx
+      # kernel_pkg is the BARE kernel name; nv_kernel_pkg is already an
+      # -nvidia-open suffixed name and cannot be reused here.
+      local legacy_cands=()
+      if [[ -n "$kernel_pkg" ]]; then
+        legacy_cands+=("${kernel_pkg}-nvidia-580xx")
+      fi
+      legacy_cands+=(
+        linux-cachyos-bore-lto-nvidia-580xx
+        linux-cachyos-bore-nvidia-580xx
+      )
+      for m in "${legacy_cands[@]}"; do
+        if pkg_available "$m"; then
+          NVIDIA_MODULE="$m"
+          break
+        fi
+      done
+    fi
+    if [[ -n "$NVIDIA_MODULE" ]]; then
+      install_pkgs "$NVIDIA_MODULE" || true
+    else
+      # no prebuilt module for this card/kernel: build it
+      install_pkgs nvidia-580xx-dkms nvidia-580xx-utils linux-headers || true
+    fi
+    install_pkgs nvidia-580xx-settings libvdpau || true
+  else
+    NVIDIA_UTILS="nvidia-utils"
+    if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
+      for m in "$nv_kernel_pkg" \
+               linux-cachyos-bore-lto-nvidia-open \
+               linux-cachyos-bore-nvidia-open; do
+        if pkg_available "$m"; then
+          NVIDIA_MODULE="$m"
+          break
+        fi
+      done
+    fi
+    if [[ -n "$NVIDIA_MODULE" ]]; then
+      install_pkgs "$NVIDIA_MODULE" || true
+    else
+      # nvidia-dkms is a virtual provides resolved by pacman; the real
+      # package is nvidia-open-dkms for Turing+.
+      install_pkgs nvidia-open-dkms nvidia-utils linux-headers || true
+    fi
+    install_pkgs nvidia-utils nvidia-settings libvdpau || true
+  fi
+
+  info "nvidia module: ${NVIDIA_MODULE:-dkms} / userspace: $NVIDIA_UTILS"
+}
+
 # Install all official repository packages by category
 install_official_packages() {
   # Kernel selection is tier-aware. Package naming (verified 2026-09-27 from the
@@ -1803,73 +1908,7 @@ install_official_packages() {
   # GPU-specific packages
   case "$GPU" in
     nvidia)
-      # Two separate install paths, because the driver split is real:
-      #
-      #   Turing/Ampere/Ada+  -> nvidia-open modules (open kernel + userspace)
-      #   Pascal/Maxwell/Kepler/Volta -> proprietary 580xx (open CANNOT bind)
-      #
-      # Verified from the CachyOS DBs (%DEPENDS% of the prebuilt modules):
-      #   linux-cachyos-bore-lto-nvidia-open   -> nvidia-utils=620.73.04
-      #   linux-cachyos-bore-lto-nvidia-580xx  -> nvidia-580xx-utils=580.196.07
-      # So the userspace package MUST match the module. Installing
-      # nvidia-utils alongside a 580xx module leaves the module unloadable.
-      #
-      # nvidia-580xx-utils exists in the CachyOS *generic* repo only (Artix
-      # also carries it); the v3/v4/znver4 repos ship the 580xx kernel modules
-      # but not that userspace package, so mixing tiers can miss it.
-      if [[ "$NVIDIA_LEGACY" -eq 1 ]]; then
-        NVIDIA_UTILS="nvidia-580xx-utils"
-        if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
-          # "${kernel_pkg}-nvidia-580xx" -- NOT "${nv_kernel_pkg}580xx".
-          # The prebuilt module names insert "-nvidia-" before the variant:
-          #   linux-cachyos-bore-lto + -nvidia-580xx
-          # kernel_pkg is the BARE kernel name; nv_kernel_pkg is already an
-          # -nvidia-open suffixed name and cannot be reused here.
-          local legacy_cands=()
-          if [[ -n "$kernel_pkg" ]]; then
-            legacy_cands+=("${kernel_pkg}-nvidia-580xx")
-          fi
-          legacy_cands+=(
-            linux-cachyos-bore-lto-nvidia-580xx
-            linux-cachyos-bore-nvidia-580xx
-          )
-          for m in "${legacy_cands[@]}"; do
-            if pkg_available "$m"; then
-              NVIDIA_MODULE="$m"
-              break
-            fi
-          done
-        fi
-        if [[ -n "$NVIDIA_MODULE" ]]; then
-          install_pkgs "$NVIDIA_MODULE" || true
-        else
-          # no prebuilt module for this card/kernel: build it
-          install_pkgs nvidia-580xx-dkms nvidia-580xx-utils linux-headers || true
-        fi
-        install_pkgs nvidia-580xx-settings libvdpau || true
-      else
-        NVIDIA_UTILS="nvidia-utils"
-        if ls "$MOUNT"/boot/vmlinuz-linux-cachyos* >/dev/null 2>&1; then
-          for m in "$nv_kernel_pkg" \
-                   linux-cachyos-bore-lto-nvidia-open \
-                   linux-cachyos-bore-nvidia-open; do
-            if pkg_available "$m"; then
-              NVIDIA_MODULE="$m"
-              break
-            fi
-          done
-        fi
-        if [[ -n "$NVIDIA_MODULE" ]]; then
-          install_pkgs "$NVIDIA_MODULE" || true
-        else
-          # nvidia-dkms is a virtual provides resolved by pacman; the real
-          # package is nvidia-open-dkms for Turing+.
-          install_pkgs nvidia-open-dkms nvidia-utils linux-headers || true
-        fi
-        install_pkgs nvidia-utils nvidia-settings libvdpau || true
-      fi
-
-      info "nvidia module: ${NVIDIA_MODULE:-dkms} / userspace: $NVIDIA_UTILS"
+      install_nvidia_stack
       ;;
     amd)
       # libva-mesa-driver and mesa-vdpau are provides of `mesa`, not package
@@ -1900,6 +1939,16 @@ install_official_packages() {
       info "intel userspace: $([[ "$INTEL_ARC" -eq 1 ]] && echo 'intel-media-driver (Arc/Xe)' || { [[ "$INTEL_LEGACY" -eq 1 ]] && echo 'libva-intel-driver (pre-Broadwell)' || echo 'intel-media-driver (i915)'; })"
       ;;
   esac
+
+  # Hybrid graphics (Optimus / MUX-less laptops): the panel is driven by the
+  # Intel/AMD iGPU, so GPU is "intel"/"amd" and the nvidia) case above never
+  # runs -- but the NVIDIA dGPU is still there and needs its driver. Install
+  # the NVIDIA stack in addition to the primary GPU's stack.
+  if [[ "$NVIDIA_PRESENT" -eq 1 && "$GPU" != "nvidia" ]]; then
+    info "hybrid graphics: NVIDIA dGPU present, installing its stack alongside $GPU primary"
+    detect_nvidia_legacy
+    install_nvidia_stack
+  fi
 
   info "installing bootloader packages"
   chroot_raw pacman -Si limine >/dev/null 2>&1 \
@@ -1960,11 +2009,10 @@ EOF
 Section "InputClass"
     Identifier "system-keyboard"
     MatchIsKeyboard "on"
-    Driver "evdev"
     Option "XkbLayout" "$XKB_LAYOUT"
 EOF
   if [[ -n "$XKB_VARIANT" ]]; then
-    echo "    Option "XkbVariant" "$XKB_VARIANT"" >> "$MOUNT/etc/X11/xorg.conf.d/00-keyboard.conf"
+    printf '    Option "XkbVariant" "%s"\n' "$XKB_VARIANT" >> "$MOUNT/etc/X11/xorg.conf.d/00-keyboard.conf"
   fi
   echo 'EndSection' >> "$MOUNT/etc/X11/xorg.conf.d/00-keyboard.conf"
 
@@ -2039,7 +2087,7 @@ configure_mkinitcpio() {
   # If early KMS is ever genuinely wanted, add the modules back by hand and
   # rebuild with `mkinitcpio -P`; PURITY_NVIDIA_EARLY_KMS=1 in the installer
   # environment does the same thing without editing this file.
-  if [[ "$GPU" == "nvidia" && "${PURITY_NVIDIA_EARLY_KMS:-0}" -eq 1 ]]; then
+  if [[ "$NVIDIA_PRESENT" -eq 1 && "${PURITY_NVIDIA_EARLY_KMS:-0}" -eq 1 ]]; then
     modules="$modules nvidia nvidia_modeset nvidia_uvm nvidia_drm"
     warn "PURITY_NVIDIA_EARLY_KMS=1: nvidia modules forced into the initramfs (this is what hangs some hybrid laptops)"
   fi
@@ -2169,11 +2217,11 @@ setup_audio_services() {
   # pipewire core daemon.
   make_supervised_service user-pipewire '#!/bin/sh
 exec 2>&1
-exec /usr/bin/pipewire'
+exec /usr/bin/pipewire' "$home_dir/.local/var/log/purity/pipewire"
   # PulseAudio compatibility layer (what libpulse clients talk to).
   make_supervised_service user-pipewire-pulse '#!/bin/sh
 exec 2>&1
-exec /usr/bin/pipewire-pulse'
+exec /usr/bin/pipewire-pulse' "$home_dir/.local/var/log/purity/pipewire-pulse"
   # PipeWire session manager: without it pipewire starts but exposes no
   # devices at all. Logs go to the user's home (a per-user service must not
   # write into /var/log as root).
@@ -2275,11 +2323,12 @@ configure_bluetooth() {
 
     # Never make the box discoverable or pairable on its own: this is a laptop
     # that will sit in public places, and a permanently discoverable host is an
-    # unsolicited-pairing and device-fingerprinting surface. Pairing is done on
-    # demand with `bluetoothctl` (or `bluetoothctl pair <mac>`), which works
-    # regardless of discoverability.
-    sed -i -E 's|^#?[[:space:]]*DiscoverableTimeout[[:space:]]*=.*|DiscoverableTimeout=0|' "$bt_conf"
-    sed -i -E 's|^#?[[:space:]]*PairableTimeout[[:space:]]*=.*|PairableTimeout=0|' "$bt_conf"
+    # unsolicited-pairing and device-fingerprinting surface. 180s bounds the
+    # window if something does make it discoverable -- 0 would mean "never
+    # expire", the exact opposite. Pairing is done on demand with
+    # `bluetoothctl` (or `bluetoothctl pair <mac>`), which works regardless.
+    sed -i -E 's|^#?[[:space:]]*DiscoverableTimeout[[:space:]]*=.*|DiscoverableTimeout=180|' "$bt_conf"
+    sed -i -E 's|^#?[[:space:]]*PairableTimeout[[:space:]]*=.*|PairableTimeout=180|' "$bt_conf"
 
     # Dual mode (BR/EDR + LE) is the default and what every laptop adapter and
     # consumer peripheral expects; stated explicitly so a future default change
@@ -2560,13 +2609,22 @@ EOF
 # Write one runit service directory with a run script that calls runit-timer.
 make_runit_service() {
   local name="$1" interval="$2" delay="$3"; shift 3
-  mkdir -p "$MOUNT/etc/runit/sv/$name"
+  mkdir -p "$MOUNT/etc/runit/sv/$name/log"
   cat > "$MOUNT/etc/runit/sv/$name/run" <<EOF
 #!/bin/sh
 exec 2>&1
 exec /usr/local/bin/runit-timer $interval $delay $*
 EOF
   chmod +x "$MOUNT/etc/runit/sv/$name/run"
+  # log/ half, same rule as make_supervised_service: a service dir without a
+  # log/run has nowhere to put the daemon's output.
+  cat > "$MOUNT/etc/runit/sv/$name/log/run" <<EOF
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/log/$name
+exec svlogd -tt /var/log/$name
+EOF
+  chmod +x "$MOUNT/etc/runit/sv/$name/log/run"
 }
 
 make_runit_timers() {
@@ -2663,7 +2721,9 @@ kernel.unprivileged_bpf_disabled = 1
 kernel.yama.ptrace_scope = 1
 # Disable SysRq except for the safe subset; stops forced-crash abuse.
 kernel.sysrq = 0
-# Randomise the kernel stack offset on every syscall.
+# Full ASLR randomisation (randomize_va_space=2 is the default; stated
+# explicitly). The kernel stack offset is a separate knob,
+# kernel.randomize_kstack_offset, and is left at its default.
 kernel.randomize_va_space = 2
 
 # --- network stack ------------------------------------------------------
@@ -2722,9 +2782,16 @@ EOF
   fi
 
   # /var/tmp keeps exec (some build tooling needs it) but loses setuid.
-  awk '$2 == "/var/tmp" {found=1} END {exit !found}' "$MOUNT/etc/fstab" || \
+  # fstabgen always emits a /var/tmp line (subvol=@tmp), so the old
+  # "append only if absent" form never fired. Rewrite the existing line's
+  # options to add nosuid (idempotent), and only append if it is truly absent.
+  if awk '$2 == "/var/tmp" {found=1} END {exit !found}' "$MOUNT/etc/fstab"; then
+    awk 'BEGIN{OFS="\t"} $2=="/var/tmp" && $4 !~ /(^|,)nosuid(,|$)/ {$4=$4",nosuid"} {print}' \
+      "$MOUNT/etc/fstab" > "$MOUNT/etc/fstab.new" && mv "$MOUNT/etc/fstab.new" "$MOUNT/etc/fstab"
+  else
     echo 'tmpfs /var/tmp tmpfs defaults,noatime,mode=1777,nodev,nosuid 0 0' \
       >> "$MOUNT/etc/fstab"
+  fi
 
   # ---------------------------------------------------------------
   # WiFi MAC randomisation. NetworkManager by default exposes the hardware
@@ -2829,12 +2896,12 @@ EOF
       warn "custom dnscrypt-proxy.toml does not listen on 127.0.0.1:5354 — dnsmasq forward will fail"
     fi
   elif [[ -f "$dcp" ]]; then
-    sed -i "s|^listen_addresses = .*|listen_addresses = ['127.0.0.1:5354']|" "$dcp"
+    sed -i "s|^listen_addresses = .*|listen_addresses = ['127.0.0.1:5354', '[::1]:5354']|" "$dcp"
   else
     cat > "$dcp" <<'EOF'
 # fallback placeholder: dnscrypt-proxy package config was missing.
 # dnsmasq forwards to this port; add real server config or DNS stays dead.
-listen_addresses = ['127.0.0.1:5354']
+listen_addresses = ['127.0.0.1:5354', '[::1]:5354']
 EOF
     warn "dnscrypt-proxy package config missing — placeholder written, DNS will not resolve until configured"
   fi
@@ -2935,19 +3002,23 @@ generate_ssh_key() {
   else
     mkdir -p "$ssh_dir"
     chmod 700 "$ssh_dir"
-    chown -R "$(id -u "$USERNAME"):$(id -g "$USERNAME")" "$ssh_dir" 2>/dev/null \
-      || chroot_raw chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
+    chroot_raw chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
 
     # -q keeps the output clean, -N takes the passphrase (empty allowed),
     # </dev/null stops any interactive prompt from hanging the install.
-    if ! ssh-keygen -q -t ed25519 -f "$key" -N "$SSH_KEY_PASSPHRASE" \
-         -C "$USERNAME@$HOSTNAME" </dev/null; then
+    # Generate inside the chroot: openssh is installed in the target by
+    # install_ssh (which runs before this), and a host-side ssh-keygen would
+    # leave the private key root-owned and unreadable to its owner.
+    if ! chroot_raw ssh-keygen -q -t ed25519 -f "/home/$USERNAME/.ssh/id_ed25519" \
+         -N "$SSH_KEY_PASSPHRASE" -C "$USERNAME@$HOSTNAME" </dev/null; then
       warn "ssh-keygen failed — no key generated"
       FAILED+=("ssh: ssh-keygen failed")
       return 1
     fi
     chmod 600 "$key"
     chmod 644 "$key.pub"
+    chroot_raw chown "$USERNAME:$USERNAME" \
+      "/home/$USERNAME/.ssh/id_ed25519" "/home/$USERNAME/.ssh/id_ed25519.pub"
     SSH_KEY_CREATED=1
   fi
 
@@ -2959,8 +3030,7 @@ generate_ssh_key() {
     cat "$key.pub" >> "$auth"
   fi
   chmod 600 "$auth"
-  chown "$USERNAME:$USERNAME" "$auth" 2>/dev/null \
-    || chroot_raw chown "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh/authorized_keys"
+  chroot_raw chown "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh/authorized_keys"
 
   # Verify, because a wrong permission here is the #1 cause of
   # "Permission denied (publickey)" (docs/ssh4noobs.md, "Do not skip the chmod").
@@ -3032,7 +3102,9 @@ EOF
     # sshd_config must actually include the drop-in dir, or the file above is
     # ignored. Arch's stock config does; guard anyway.
     if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$sshd_conf"; then
-      printf '\n# purity: include hardening drop-ins\nInclude /etc/ssh/sshd_config.d/*.conf\n' >> "$sshd_conf"
+      # Prepend, not append: sshd takes the FIRST value for most options, so
+      # an Include at the bottom would lose to the stock defaults above it.
+      sed -i '1i # purity: include hardening drop-ins\nInclude /etc/ssh/sshd_config.d/*.conf' "$sshd_conf"
     fi
 
     # Validate before the service can start. A bad config means no sshd at
@@ -3100,6 +3172,7 @@ Operation = Install
 Operation = Upgrade
 Target = boot/vmlinuz*
 Target = boot/initramfs*
+Target = usr/share/limine/
 
 [Action]
 Description = Reinstalling limine boot files...
@@ -3224,7 +3297,9 @@ verify_timesync() {
   fi
 
   local nts
-  nts="$(grep -c 'nts' "$MOUNT/etc/chrony.conf" || true)"
+  # count configured NTS *sources* (server ... nts), not every line
+  # containing "nts" -- ntsdumpdir would otherwise inflate the count
+  nts="$(grep -cE '^[[:space:]]*(server|pool)[[:space:]].*[[:space:]]nts([[:space:]]|$)' "$MOUNT/etc/chrony.conf" || true)"
   if [[ "${nts:-0}" -gt 0 ]]; then
     info "chrony configured with $nts NTS-authenticated source(s)"
   else
@@ -3387,7 +3462,7 @@ configure_bootloader() {
   if [[ "${PURITY_DEBUG:-0}" -eq 1 ]]; then
     cmdline+=" debug break=pre-udev"
   fi
-  if [[ "$GPU" == "nvidia" && "${PURITY_NVIDIA_EARLY_KMS:-0}" -eq 1 ]]; then
+  if [[ "$NVIDIA_PRESENT" -eq 1 && "${PURITY_NVIDIA_EARLY_KMS:-0}" -eq 1 ]]; then
     cmdline+=" nvidia_drm.modeset=1"
   fi
 
