@@ -1,3 +1,4 @@
-- [x] do_ssh now follows docs/ssh4noobs.md: ~/.ssh 700, home 750, authorized_keys 600, private key 600, perm verification, prints the private key + the exact "connect from" steps
+- [x] Checked ArchWiki OpenSSH/SSH keys + man sshd/sshd_config/ssh-keygen
+- [x] do_ssh: sshd -t (not -T) for validation, sshd -T dump of effective auth settings, host keys via ssh-keygen -A, home 750/700 + .ssh 700 + authorized_keys 600 checks, authorizedkeysfile check
 - [x] Verify: bash -n clean
-- [ ] VM test: run ssh section, key works from another machine
+- [ ] VM test: ssh section, then ssh from another machine with the printed key

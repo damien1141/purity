@@ -144,7 +144,17 @@ EOF
   if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
     sed -i '1i # purity: include hardening drop-ins\nInclude /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
   fi
+  # Generate the host keys if they are missing: a fresh install whose
+  # ssh-keygen/A path never ran has none, and sshd exits with
+  # "no host keys available -- exiting".
+  if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+    ssh-keygen -A || warn "ssh-keygen -A failed"
+  fi
+  # sshd -t, not -T: -T also validates the host keys and dies with
+  # "no host keys available" if ssh-keygen -A has not run yet.
   sshd -t || die "sshd config invalid — not restarting sshd"
+  # Show the effective config (sshd -T) so a misread drop-in is visible.
+  sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|permitrootlogin|allowgroups|authorizedkeysfile|strictmodes)' || true
   # ~/.ssh 700, home not group/world writable (docs/ssh4noobs.md: sshd
   # refuses keys whose permissions are too open).
   install -d -m 700 -o "$PRIMARY_USER" -g "$PRIMARY_USER" "$PRIMARY_HOME/.ssh"
@@ -175,12 +185,17 @@ EOF
   sv restart sshd 2>/dev/null || sv start sshd 2>/dev/null || true
 
   # Verify perms the way docs/ssh4noobs.md says to: wrong perms are the #1
-  # cause of "Permission denied (publickey)".
+  # cause of "Permission denied (publickey)" (sshd StrictModes=yes refuses
+  # group/world-writable homes and .ssh).
   local m
+  m="$(stat -c '%a' "$PRIMARY_HOME")"; [[ "$m" == "750" || "$m" == "700" ]] || warn "home is $m, sshd StrictModes wants 750/700"
   m="$(stat -c '%a' "$PRIMARY_HOME/.ssh")"; [[ "$m" == "700" ]] || warn "~/.ssh is $m, sshd wants 700"
   m="$(stat -c '%a' "$PRIMARY_HOME/.ssh/authorized_keys")"; [[ "$m" == "600" ]] || warn "authorized_keys is $m, sshd wants 600"
   grep -qxF "$(cat "$PRIMARY_HOME/.ssh/id_ed25519.pub")" "$PRIMARY_HOME/.ssh/authorized_keys" \
     || die "authorized_keys does not contain the new key"
+  # sshd -T must show the key file and keys-only auth, or logins will fail.
+  sshd -T 2>/dev/null | grep -q 'authorizedkeysfile .ssh/authorized_keys' \
+    || warn "sshd -T does not show .ssh/authorized_keys"
 
   ok "sshd hardened; copy $PRIMARY_HOME/.ssh/id_ed25519 off this box"
   printf '\n  Now, on the machine you will connect FROM (docs/ssh4noobs.md):\n'
