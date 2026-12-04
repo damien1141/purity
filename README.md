@@ -83,6 +83,10 @@ purity/
 │   ├── purity-post-install.sh # /usr/local/bin/purity-post-install — ssh + optional bits, idempotent
 │   ├── purity-snapshot     # /usr/local/bin/purity-snapshot — hourly snapper timeline
 │   ├── purity-maintenance  # /usr/local/bin/purity-maintenance — daily/weekly housekeeping
+│   ├── services/           # runit service dirs fetched by `purity-post-install update`
+│   │   ├── manifest        #   <dir>/payload -> /usr/local/bin/<helper> [__TOKEN__]
+│   │   ├── purity-snapshot/{run,log/run,payload}
+│   │   └── purity-maintenance/{run,log/run,payload}
 │   ├── limine-assets/black.bmp
 │   ├── mirror-rank.sh      # Standalone mirrorlist ranker
 │   └── network/
@@ -155,6 +159,22 @@ sudo purity-post-install
 It asks for a key passphrase and generates `~/.ssh/id_ed25519` **as your user**, installs the public half into `~/.ssh/authorized_keys` with `700`/`600`, writes the keys-only drop-in, validates with `sshd -t`, and restarts sshd. **Copy the private key off the machine** — it is the only way in.
 
 The same script changes or removes hostname, timezone, locale, keymap, the dnsmasq whitelist, audio, bluetooth and docker. It is idempotent: re-running with the same answers is a no-op.
+
+### Updating an already-installed box
+
+An older purity install can pull the current runit services without reinstalling:
+
+```bash
+sudo purity-post-install update      # or: menu -> 10) update
+```
+
+It fetches `extra/services/` from the GitHub repo (`damien1141/purity`, `main` by default; press Enter at the prompt to accept, or type another raw base), then for each service in the manifest:
+
+- rewrites `/etc/runit/sv/<name>/run` and `log/run`
+- refreshes the helper script the service calls (`/usr/local/bin/purity-snapshot`, `purity-maintenance`)
+- restarts the service **only if it was already enabled** — a disabled service stays disabled
+
+`__SSD__` in the maintenance payload keeps the box's existing SSD setting, so an update never flips your trim behaviour. Services you added yourself with `newservice` are not in the manifest and are never touched. If the repo is unreachable the script changes nothing and exits non-zero.
 
 Start at **[docs/ssh4noobs.md](docs/ssh4noobs.md)** if that surprises you.
 

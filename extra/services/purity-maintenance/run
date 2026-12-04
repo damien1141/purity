@@ -1,0 +1,6 @@
+#!/bin/sh
+# purity-maintenance -- daily housekeeping tick; the weekly work (mirror rerank,
+# dnsmasq mirror whitelist, btrfs balance, fstrim) is gated on Sunday inside
+# /usr/local/bin/purity-maintenance itself, so this only ticks daily.
+exec 2>&1
+exec /usr/local/bin/runit-timer 86400 900 /usr/local/bin/purity-maintenance

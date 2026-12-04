@@ -1,0 +1,4 @@
+#!/bin/sh
+# purity-snapshot -- hourly snapper timeline snapshot + retention cleanup.
+exec 2>&1
+exec /usr/local/bin/runit-timer 3600 300 /usr/local/bin/purity-snapshot

@@ -5,6 +5,8 @@
 #   sudo purity-post-install            # interactive menu
 #   sudo purity-post-install --all      # re-apply every section with its current values
 #   sudo purity-post-install --list     # show what each section would do
+#   sudo purity-post-install update     # fetch the latest purity runit services
+#                                       #   from GitHub and install them
 #
 # Idempotent: every section keeps its current value unless you change it, so
 # re-running is safe. The ssh key is generated AS YOUR USER (not root), so it
@@ -271,15 +273,253 @@ do_docker(){
   ok "docker installed"
 }
 
-SECTIONS=(hostname timezone locale keymap ssh dnsmasq audio bluetooth docker)
+# ---------------------------------------------------------------------------
+# 10. Update: pull the latest purity runit services from GitHub
+# ---------------------------------------------------------------------------
+# Why this exists: an "old" purity box has whatever runit services were in the
+# repo at install time. Service definitions and the helper scripts they call
+# drift afterwards, and there was no way to get the new ones without reinstalling.
+#
+# What it touches (and nothing else):
+#   /etc/runit/sv/<name>/{run,log/run}   from extra/services/<name>/
+#   /usr/local/bin/<helper>              from extra/services/<name>/payload
+#   /etc/runit/runsvdir/default/<name>   symlink, only if it was already enabled
+#
+# Deliberately NOT touched: services you added yourself with newservice (anything
+# not listed in extra/services/manifest), your hostname/locale/ssh config, and
+# any service dir that is not part of the manifest.
+# Empty on a real box. Tests set it to a scratch dir so the whole runit tree
+# can be faked without touching the live system.
+PURITY_ROOT="${PURITY_ROOT-}"
+PURETY_REPO_RAW="${PURETY_REPO_RAW-https://raw.githubusercontent.com/damien1141/purity/main}"
+PURETY_SERVICES_DIR="${PURETY_SERVICES_DIR-${PURITY_ROOT}/usr/local/share/purity/services}"
+
+# Current value of the update section, for the menu.
+cur_update(){
+  if [[ -f "${PURITY_ROOT}/etc/purity-update.conf" ]]; then
+    tr '\n' ' ' < "${PURITY_ROOT}/etc/purity-update.conf" | sed 's/[[:space:]]*$//'
+  else
+    echo "not configured (default repo)"
+  fi
+}
+
+# Fetch one path from the repo to stdout. Dies with a readable message: a
+# network failure here must not look like a broken script.
+_purity_fetch(){
+  # Deliberately not a one-liner "local base=..." : keep the declaration and
+  # the assignment on separate lines (see the note at PURETY_REPO_RAW above).
+  local rel dest base
+  rel="$1"; dest="$2"
+  # Plain if-blocks on purpose. A self-referencing ${VAR:-...} / ${VAR-...}
+  # expansion is unreliable under `set -u` in this script's context.
+  base="$PURETY_REPO_RAW"
+  if [[ -z "$base" ]]; then
+    base="https://raw.githubusercontent.com/damien1141/purity/main"
+  fi
+  base="${base%/}"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 30 "$base/$rel" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 30 -O "$dest" "$base/$rel"
+  else
+    die "need curl or wget to fetch $rel"
+  fi
+}
+
+# Strip CR (in case the repo ever ships CRLF) and drop comments/blank lines.
+# Always ends with a newline: while-read silently drops a final unterminated
+# line, which would skip the last service in the manifest.
+_purity_manifest_lines(){
+  sed -e 's/\r$//' "$1" | grep -vE '^[[:space:]]*(#|$)' || true
+}
+
+# Download the services tree into $PURETY_SERVICES_DIR (a staging dir, never
+# straight into /etc/runit). Returns 1 if the manifest itself cannot be had,
+# which is the "repo unreachable / no services dir" case.
+_purity_fetch_services(){
+  # Separate declaration/assignment: "local x=$GLOBAL/y" is evaluated in the
+  # function scope, where the global is not yet visible under `set -u`.
+  local manifest
+  manifest="$PURETY_SERVICES_DIR/manifest"
+  rm -rf "$PURETY_SERVICES_DIR"
+  mkdir -p "$PURETY_SERVICES_DIR"
+  if ! _purity_fetch "extra/services/manifest" "$manifest.new"; then
+    rm -f "$manifest.new"
+    return 1
+  fi
+  mv "$manifest.new" "$manifest"
+
+  # Every <dir>/payload line in the manifest is a file we need. The manifest is
+  # untrusted network data: only a plain <dir>/payload path is accepted.
+  local line src rel ok=0
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    src="${line%%[[:space:]]*}"
+    case "$src" in
+      */payload) : ;;
+      *) warn "manifest: bad entry '$src', skipped"; continue ;;
+    esac
+    rel="extra/services/$src"
+    mkdir -p "$PURETY_SERVICES_DIR/$(dirname "$src")"
+    if ! _purity_fetch "$rel" "$PURETY_SERVICES_DIR/$src"; then
+      warn "could not fetch $rel"
+      ok=1
+    fi
+  done < <(_purity_manifest_lines "$manifest")
+
+  # The run/log halves of every service dir. log/run is optional upstream, so a
+  # 404 there is not fatal; run is.
+  local d
+  for d in "$PURETY_SERVICES_DIR"/*/; do
+    [[ -d "$d" ]] || continue
+    d="${d%/}"
+    mkdir -p "$d/log"
+    if ! _purity_fetch "extra/services/$(basename "$d")/run" "$d/run.new"; then
+      warn "could not fetch run for $(basename "$d")"
+      rm -f "$d/run.new"
+      ok=1
+      continue
+    fi
+    mv "$d/run.new" "$d/run"
+    if _purity_fetch "extra/services/$(basename "$d")/log/run" "$d/log/run.new" 2>/dev/null; then
+      mv "$d/log/run.new" "$d/log/run"
+    else
+      rm -f "$d/log/run.new"
+    fi
+  done
+  return "$ok"
+}
+
+# Install one service: copy run/log into /etc/runit/sv, refresh the helper the
+# payload calls, re-enable the service only if it was already enabled.
+do_update(){
+  title "Update purity runit services from GitHub"
+  # Remembers the repo base from the last run. Sourced with set +u: the file
+  # is written by us, but a partial/corrupt one must not kill the script.
+  if [[ -f "${PURITY_ROOT}/etc/purity-update.conf" ]]; then
+    set +u
+    # shellcheck disable=SC1091
+    . "${PURITY_ROOT}/etc/purity-update.conf"
+    set -u
+  fi
+  # Prompt default: the remembered repo if we have one, else upstream.
+  # Explicit IFS: the script-wide IFS (newline+tab) has no space, which would
+  # strip the space out of the prompt and mangle the typed URL.
+  # NOT "local _update_base=$PURETY_REPO_RAW": a local whose initializer
+  # references a global is unreliable under `set -u` here. Declare, then assign.
+  local _update_base
+  _update_base="$PURETY_REPO_RAW"
+  if [[ -z "$_update_base" ]]; then
+    _update_base="https://raw.githubusercontent.com/damien1141/purity/main"
+  fi
+  IFS= read -rp "repo raw base (blank = ${_update_base}): " v || v=""
+  if [[ -n "$v" ]]; then
+    _update_base="$v"
+  fi
+  PURETY_REPO_RAW="$_update_base"
+  info "fetching services from $PURETY_REPO_RAW"
+  if ! _purity_fetch_services; then
+    warn "could not fetch the services tree from $PURETY_REPO_RAW"
+    warn "nothing changed (is the repo reachable, and does extra/services exist on it?)"
+    return 1
+  fi
+
+  # Read the manifest and install each entry. The manifest is data from the
+  # network: paths are re-validated here, never trusted.
+  local line dir helper tok src svdir name enabled=0 n=0
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    dir="${line%%/*}"
+    case "$dir" in
+      ''|.*|*/*|*\ *|*\**) warn "manifest: bad service dir '$dir', skipped"; continue ;; esac
+    src="$PURETY_SERVICES_DIR/$dir"
+    [[ -f "$src/run" ]] || { warn "manifest: $dir has no run script, skipped"; continue; }
+    [[ -d "${PURITY_ROOT}/etc/runit/sv/$dir" || -L "${PURITY_ROOT}/etc/runit/runsvdir/default/$dir" ]] \
+      || { warn "service $dir is not on this box (was it removed on purpose?); run: newservice $dir ..."; continue; }
+
+    # payload -> /usr/local/bin/<helper> [__TOKEN__]
+    helper=""; tok=""
+    if [[ -f "$src/payload" ]]; then
+      # "<dir>/payload -> <helper> [token]": strip the "-> " and read the
+      # helper path plus the optional substitution token.
+      # Explicit IFS: the script-wide IFS (newline+tab) has no space, so
+      # without this the whole remainder lands in $helper.
+      IFS=' ' read -r helper tok _ < <(awk -v d="$dir" '
+        $1 == d"/payload" { sub(/^[^ ]+[[:space:]]*->[[:space:]]*/, ""); print; exit }' \
+        < <(_purity_manifest_lines "$PURETY_SERVICES_DIR/manifest"))
+      case "$helper" in
+        /usr/local/bin/*) : ;;
+        *) warn "manifest: bad helper path '$helper' for $dir, skipping payload"; helper="" ;;
+      esac
+      if [[ -n "$helper" ]]; then
+        # __SSD__ (the only placeholder) keeps the box's current setting: the
+        # installed script already has it substituted, so reuse that value.
+        if [[ "$tok" == "__SSD__" ]]; then
+          tok="$(sed -n 's/^SSD=\([01]\)$/\1/p' "${PURITY_ROOT}${helper}" 2>/dev/null | head -n1)"
+          [[ -n "$tok" ]] || tok=0
+        else
+          tok=""
+        fi
+        # $PURITY_ROOT is empty on a real box; tests point it at a fake root.
+        sed "s/__SSD__/${tok}/" "$src/payload" > "${PURITY_ROOT}${helper}.new" \
+          && chmod 755 "${PURITY_ROOT}${helper}.new" \
+          && mv "${PURITY_ROOT}${helper}.new" "${PURITY_ROOT}${helper}" \
+          || { rm -f "${PURITY_ROOT}${helper}.new"; warn "could not install $helper"; }
+      fi
+    fi
+
+    # run + log/run. A service whose dir came from a package (sshd) has only
+    # the runsvdir symlink and no sv/ dir: there is nothing to rewrite there,
+    # but the helper above was still refreshed.
+    svdir="${PURITY_ROOT}/etc/runit/sv/$dir"
+    if [[ -d "$svdir" ]]; then
+      install -m755 "$src/run" "$svdir/run.new" && mv "$svdir/run.new" "$svdir/run" \
+        || { rm -f "$svdir/run.new"; warn "could not install $dir/run"; }
+      if [[ -f "$src/log/run" ]]; then
+        mkdir -p "$svdir/log"
+        install -m755 "$src/log/run" "$svdir/log/run.new" && mv "$svdir/log/run.new" "$svdir/log/run" \
+          || { rm -f "$svdir/log/run.new"; warn "could not install $dir/log/run"; }
+      fi
+    fi
+
+    name="$dir"
+    if [[ -L "${PURITY_ROOT}/etc/runit/runsvdir/default/$name" ]]; then enabled=1; else enabled=0; fi
+    if (( enabled )); then
+      ln -sfn "/etc/runit/sv/$name" "${PURITY_ROOT}/etc/runit/runsvdir/default/$name"
+      # sv talks to the live runsvdir; while updating from a chroot/pre-boot
+      # there is none, and it prints "unable to open supervise/control".
+      sv restart "$name" >/dev/null 2>&1 || sv start "$name" >/dev/null 2>&1 || true
+    fi
+    ok "$name updated$( (( enabled )) && echo ' (enabled, restarted)' || echo ' (not enabled, left alone)')"
+    n=$((n + 1))
+  done < <(_purity_manifest_lines "$PURETY_SERVICES_DIR/manifest")
+
+  # Remember the repo so a later run defaults to it.
+  { echo "PURITY_REPO_RAW=$PURETY_REPO_RAW"; } > "${PURITY_ROOT}/etc/purity-update.conf"
+
+  if (( n == 0 )); then
+    warn "no services were updated"
+    return 1
+  fi
+  ok "$n service(s) updated from $PURETY_REPO_RAW"
+}
+
+SECTIONS=(hostname timezone locale keymap ssh dnsmasq audio bluetooth docker update)
 do_section(){ case "$1" in
   hostname) do_hostname;; timezone) do_timezone;; locale) do_locale;; keymap) do_keymap;;
-  ssh) do_ssh;; dnsmasq) do_dnsmasq;; audio) do_audio;; bluetooth) do_bluetooth;; docker) do_docker;; esac; }
+  ssh) do_ssh;; dnsmasq) do_dnsmasq;; audio) do_audio;; bluetooth) do_bluetooth;; docker) do_docker;;
+  update) do_update;; esac; }
 cur_section(){ case "$1" in
   hostname) cur_hostname;; timezone) cur_timezone;; locale) cur_locale;; keymap) cur_keymap;;
-  ssh) cur_ssh;; dnsmasq) cur_dnsmasq;; audio) cur_pkg pipewire;; bluetooth) cur_pkg bluez;; docker) cur_pkg docker;; esac; }
+  ssh) cur_ssh;; dnsmasq) cur_dnsmasq;; audio) cur_pkg pipewire;; bluetooth) cur_pkg bluez;; docker) cur_pkg docker;;
+  update) cur_update;; esac; }
 
 case "${1:-}" in
+  --update|update)
+    # Non-interactive entry point: an old box can pull the current services
+    # without walking the menu. Same code path as menu item 10.
+    do_update
+    exit $? ;;
   --list)
     for s in "${SECTIONS[@]}"; do printf '  %-10s %s\n' "$s" "$(cur_section "$s")"; done
     exit 0 ;;

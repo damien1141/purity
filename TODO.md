@@ -1,4 +1,5 @@
-- [x] Checked ArchWiki OpenSSH/SSH keys + man sshd/sshd_config/ssh-keygen
-- [x] do_ssh: sshd -t (not -T) for validation, sshd -T dump of effective auth settings, host keys via ssh-keygen -A, home 750/700 + .ssh 700 + authorized_keys 600 checks, authorizedkeysfile check
-- [x] Verify: bash -n clean
-- [ ] VM test: ssh section, then ssh from another machine with the printed key
+- [x] Add `extra/services/` tree (purity-snapshot, purity-maintenance + runit run/log scripts + manifest)
+- [x] Add `do_update`/`cur_update` to extra/purity-post-install.sh (fetch latest services from GitHub)
+- [x] Register `update` in SECTIONS so menu / --list / --all pick it up
+- [x] Verify: bash -n clean on both scripts, --list, menu, offline failure path, idempotency
+- [ ] VM test: run `sudo purity-post-install update` on a real box after extra/services is pushed

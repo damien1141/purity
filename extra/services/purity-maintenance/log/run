@@ -1,0 +1,4 @@
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/log/purity-maintenance
+exec svlogd -tt /var/log/purity-maintenance

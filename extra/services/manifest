@@ -1,0 +1,6 @@
+# per-service payload -> installed helper script.
+# One entry per line: <dir>/payload -> /usr/local/bin/<helper>, or
+# <dir>/payload -> /usr/local/bin/<helper> __TOKEN__ for a placeholder
+# (__SSD__ is the installer's SSD flag; update mode keeps the existing value).
+purity-snapshot/payload -> /usr/local/bin/purity-snapshot
+purity-maintenance/payload -> /usr/local/bin/purity-maintenance __SSD__
